@@ -1,0 +1,48 @@
+name: build
+
+on:
+  push:
+    branches: [termux]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Zig
+        uses: mlugg/setup-zig@v2
+        with:
+          version: 0.17.1
+
+      - name: Verify embedded guest files are current
+        run: |
+          ./tools/embed-patches.sh
+          git diff --exit-code -- src/guest_files.inc
+
+      - name: Build static aarch64 binary
+        run: ./build.sh
+
+      - name: Record checksum
+        run: sha256sum build/uml4t | tee build/uml4t.sha256
+
+      - name: Upload aarch64 artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: uml4t-aarch64
+          path: |
+            build/uml4t
+            build/uml4t.sha256
+          if-no-files-found: error
+
+      - name: Smoke build (x86_64) and CLI check
+        run: |
+          TARGET=x86_64-linux-musl OUT=build/uml4t-x86_64 ./build.sh
+          ./build/uml4t-x86_64 version
+          ./build/uml4t-x86_64 --no-color --help >/dev/null
+          ./build/uml4t-x86_64 --no-color doctor || true

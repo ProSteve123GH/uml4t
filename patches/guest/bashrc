@@ -1,0 +1,7 @@
+# UML4T patch 0003: colored guest shell theme (appended to /root/.bashrc).
+export PS1='\[\e[38;5;42m\]\u@\h\[\e[0m\]:\[\e[38;5;81m\]\w\[\e[0m\]# '
+export HISTFILE=/root/.bash_history
+export HISTSIZE=2000
+alias ls='ls --color=auto'
+alias grep='grep --color=auto'
+alias ll='ls -lah'

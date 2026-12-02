@@ -1,0 +1,5 @@
+#!/bin/sh
+# UML4T patch 0002: Ubuntu's /sbin/poweroff expects systemd as PID 1.
+# Issue the kernel reboot syscall directly, after flushing the filesystem.
+sync
+exec perl -e 'syscall(142, 0xfee1dead, 672274793, 0x4321fedc, 0)'
