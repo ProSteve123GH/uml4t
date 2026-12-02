@@ -5,9 +5,11 @@
 
 #include <algorithm>
 #include <cerrno>
+#include <cctype>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <ctime>
 #include <fcntl.h>
 #include <fstream>
 #include <iostream>
@@ -36,6 +38,36 @@ static bool dry_run_skip(const string& action) {
     if (!cli::dry_run) return false;
     info("Dry-run: would " + action);
     return true;
+}
+
+static uint64_t parse_size_bytes(const string& s) {
+    if (s.empty()) return 0;
+    string digits = s;
+    uint64_t mult = 1;
+    char last = s.back();
+    if (!std::isdigit(static_cast<unsigned char>(last))) {
+        digits = s.substr(0, s.size() - 1);
+        if (last == 'K' || last == 'k') mult = 1024ULL;
+        else if (last == 'M' || last == 'm') mult = 1024ULL * 1024;
+        else if (last == 'G' || last == 'g') mult = 1024ULL * 1024 * 1024;
+        else if (last == 'T' || last == 't') mult = 1024ULL * 1024 * 1024 * 1024;
+        else return 0;
+    }
+    if (digits.empty()) return 0;
+    errno = 0;
+    char* end = nullptr;
+    unsigned long long n = std::strtoull(digits.c_str(), &end, 10);
+    if (errno || end == digits.c_str() || *end != '\0') return 0;
+    return static_cast<uint64_t>(n) * mult;
+}
+
+static string archive_stamp() {
+    std::time_t t = std::time(nullptr);
+    std::tm tm{};
+    localtime_r(&t, &tm);
+    char buf[32];
+    std::strftime(buf, sizeof(buf), "%Y%m%d-%H%M%S", &tm);
+    return buf;
 }
 
 static void version() {
@@ -566,10 +598,21 @@ static int cmd_network(Store& store, const vector<string>& a) {
     return 2;
 }
 
-static uint64_t disk_usage(const fs::path& p) {
+static uint64_t file_blocks(const fs::path& p) {
     struct stat st {};
     if (stat(p.c_str(), &st) != 0) return 0;
     return static_cast<uint64_t>(st.st_blocks) * 512ULL;
+}
+
+static uint64_t disk_usage(const fs::path& p) {
+    std::error_code ec;
+    if (!fs::is_directory(p, ec)) return file_blocks(p);
+    uint64_t total = 0;
+    for (fs::recursive_directory_iterator it(p, ec), end; it != end; it.increment(ec)) {
+        if (ec) break;
+        if (it->is_regular_file(ec)) total += file_blocks(it->path());
+    }
+    return total;
 }
 
 static string pad(const string& s, size_t w) {
@@ -1167,6 +1210,215 @@ static int cmd_rm(Store& store, const vector<string>& a) {
 }
 
 // ---------------------------------------------------------------------------
+// archives and storage
+// ---------------------------------------------------------------------------
+static bool stage_copy(const fs::path& src, const fs::path& dst, string& err) {
+    if (!fs::exists(src)) { err = "archive is missing " + src.filename().string(); return false; }
+    std::error_code ec;
+    fs::copy_file(src, dst, fs::copy_options::overwrite_existing, ec);
+    if (ec) { err = ec.message(); return false; }
+    return true;
+}
+
+static int export_archive(Store& store, const string& name, const fs::path& out) {
+    Config c = store.load(name);
+    if (live_instance(store, name))
+        throw std::runtime_error(name + " is running; stop it before export");
+    if (dry_run_skip("export " + name + " to " + out.string())) return 0;
+
+    fs::path stage = fs::path(getenv_or("TMPDIR", "/tmp")) /
+                     ("u4t-export-" + std::to_string(static_cast<long>(getpid())));
+    std::error_code ec;
+    fs::remove_all(stage, ec);
+    if (!ensure_dir(stage)) throw std::runtime_error("cannot create export staging directory");
+    string err;
+    if (!stage_copy(store.instance_dir(name) / "config", stage / "config", err) ||
+        !stage_copy(store.rootfs_image(name), stage / "rootfs.ext4", err)) {
+        fs::remove_all(stage, ec);
+        throw std::runtime_error(err);
+    }
+    bool has_data = c.data_size != "0" && fs::exists(store.data_image(name));
+    if (has_data && !stage_copy(store.data_image(name), stage / "data.ext4", err)) {
+        fs::remove_all(stage, ec);
+        throw std::runtime_error(err);
+    }
+    if (!ensure_dir(out.parent_path())) {
+        fs::remove_all(stage, ec);
+        throw std::runtime_error("cannot create archive directory: " + out.parent_path().string());
+    }
+    vector<string> argv = {"tar", "-czf", out.string(), "-C", stage.string(),
+                           "config", "rootfs.ext4"};
+    if (has_data) argv.push_back("data.ext4");
+    CmdResult r = run_capture(argv, "Writing " + out.filename().string());
+    fs::remove_all(stage, ec);
+    if (!r.ok()) throw std::runtime_error("tar failed: " + trim(r.err.empty() ? r.out : r.err));
+    banner("export · " + name);
+    kv("archive", out.string());
+    kv("size", human_size(::file_size(out)));
+    return 0;
+}
+
+static int import_archive(Store& store, const fs::path& archive,
+                          const string& override_name, bool force) {
+    if (!fs::exists(archive)) throw std::runtime_error("no such archive: " + archive.string());
+    fs::path stage = fs::path(getenv_or("TMPDIR", "/tmp")) /
+                     ("u4t-import-" + std::to_string(static_cast<long>(getpid())));
+    std::error_code ec;
+    fs::remove_all(stage, ec);
+    if (!ensure_dir(stage)) throw std::runtime_error("cannot create import staging directory");
+    CmdResult r = run_capture({"tar", "-xzf", archive.string(), "-C", stage.string()},
+                              "Reading " + archive.filename().string());
+    if (!r.ok()) {
+        fs::remove_all(stage, ec);
+        throw std::runtime_error("tar failed: " + trim(r.err.empty() ? r.out : r.err));
+    }
+    Config c = cfg::load(stage / "config");
+    if (!override_name.empty()) c.name = override_name;
+    Store::validate_name(c.name);
+    auto errors = cfg::validate(c);
+    if (!errors.empty()) { fs::remove_all(stage, ec); throw std::runtime_error(errors.front()); }
+    if (!fs::exists(stage / "rootfs.ext4")) {
+        fs::remove_all(stage, ec);
+        throw std::runtime_error("archive has no rootfs.ext4");
+    }
+    if (store.exists(c.name)) {
+        if (!force) { fs::remove_all(stage, ec); throw std::runtime_error("container already exists: " + c.name); }
+        if (live_instance(store, c.name)) stop_instance(store, c, true);
+    }
+    if (dry_run_skip("import " + c.name + " from " + archive.string())) {
+        fs::remove_all(stage, ec);
+        return 0;
+    }
+    fs::path dst = store.instance_dir(c.name);
+    if (!ensure_dir(dst)) { fs::remove_all(stage, ec); throw std::runtime_error("cannot create instance directory"); }
+    string err;
+    if (!stage_copy(stage / "config", dst / "config", err) ||
+        !stage_copy(stage / "rootfs.ext4", dst / "rootfs.ext4", err)) {
+        fs::remove_all(stage, ec);
+        throw std::runtime_error(err);
+    }
+    if (fs::exists(stage / "data.ext4") && !stage_copy(stage / "data.ext4", dst / "data.ext4", err)) {
+        fs::remove_all(stage, ec);
+        throw std::runtime_error(err);
+    }
+    fs::remove_all(stage, ec);
+    store.save(c);
+    banner("import · " + c.name);
+    kv("archive", archive.string());
+    kv("root disk", c.disk_size);
+    if (c.data_size != "0") kv("data disk", c.data_size);
+    ok("imported " + c.name);
+    return 0;
+}
+
+static int cmd_archive(Store& store, const vector<string>& a) {
+    const string sub = a[1];
+    if (sub == "export") {
+        if (a.size() < 3) throw std::runtime_error("export needs a container name");
+        fs::path out;
+        if (a.size() >= 5 && (a[3] == "-o" || a[3] == "--output")) out = a[4];
+        else if (a.size() >= 4 && a[3].rfind("-", 0) != 0) out = a[3];
+        if (out.empty())
+            out = store.root / "exports" / (a[2] + "-" + archive_stamp() + ".tar.gz");
+        return export_archive(store, a[2], out);
+    }
+    if (sub == "backup") {
+        if (a.size() < 3) throw std::runtime_error("backup needs a container name");
+        fs::path out = store.root / "backups" / (a[2] + "-" + archive_stamp() + ".tar.gz");
+        return export_archive(store, a[2], out);
+    }
+    string override, archive;
+    bool force = false;
+    if (a.size() >= 3) archive = a[2];
+    for (size_t i = 3; i < a.size(); ++i) {
+        if ((a[i] == "--name" || a[i] == "-n") && i + 1 < a.size()) override = a[++i];
+        else if (a[i] == "--force" || a[i] == "-f") force = true;
+        else throw std::runtime_error("unknown option: " + a[i]);
+    }
+    if ((sub == "import" || sub == "restore") && archive.empty())
+        throw std::runtime_error(sub + " needs an archive path");
+    if (sub == "import" || sub == "restore") return import_archive(store, archive, override, force);
+    throw std::runtime_error("unknown archive command: " + sub);
+}
+
+static int cmd_storage(Store& store, const vector<string>& a) {
+    const string sub = a[1].substr(std::string("storage-").size());
+    if (sub == "usage") {
+        vector<Config> all = store.list();
+        if (a.size() >= 3) {
+            Config c = store.load(a[2]);
+            all = {c};
+        }
+        uint64_t total = 0;
+        vector<uint64_t> sizes;
+        for (const auto& c : all) {
+            uint64_t n = disk_usage(store.rootfs_image(c.name)) +
+                         (c.data_size != "0" ? disk_usage(store.data_image(c.name)) : 0);
+            sizes.push_back(n);
+            total += n;
+        }
+        if (cli::json) {
+            std::printf("{\"store\":\"%s\",\"base_bytes\":%llu,\"total_bytes\":%llu,\"instances\":[",
+                        store.root.c_str(),
+                        static_cast<unsigned long long>(disk_usage(store.base_rootfs())),
+                        static_cast<unsigned long long>(total));
+            for (size_t i = 0; i < all.size(); ++i) {
+                if (i) std::printf(",");
+                std::printf("{\"name\":\"%s\",\"bytes\":%llu}", all[i].name.c_str(),
+                            static_cast<unsigned long long>(sizes[i]));
+            }
+            std::printf("]}\n");
+            return 0;
+        }
+        banner("storage usage");
+        kv("store", store.root.string());
+        kv("base rootfs", human_size(disk_usage(store.base_rootfs())));
+        rule("instances");
+        for (size_t i = 0; i < all.size(); ++i)
+            std::printf("  %-20s %s\n", all[i].name.c_str(), human_size(sizes[i]).c_str());
+        kv("total", human_size(total));
+        return 0;
+    }
+    if (sub == "grow") {
+        if (a.size() < 4) throw std::runtime_error("storage grow needs a name and a size");
+        Config c = store.load(a[2]);
+        const string size = a[3];
+        bool data = false;
+        for (size_t i = 4; i < a.size(); ++i) {
+            if (a[i] == "--data") data = true;
+            else throw std::runtime_error("unknown storage grow option: " + a[i]);
+        }
+        if (live_instance(store, c.name))
+            throw std::runtime_error(c.name + " is running; stop it before growing");
+        if (!cfg::valid_size(size) || size == "0")
+            throw std::runtime_error("invalid target size: " + size);
+        fs::path img = data ? store.data_image(c.name) : store.rootfs_image(c.name);
+        if (data && c.data_size == "0") throw std::runtime_error("instance has no data disk");
+        uint64_t want = parse_size_bytes(size);
+        uint64_t have = ::file_size(img);
+        if (want <= have)
+            throw std::runtime_error("target size must be larger than " + human_size(have));
+        if (which("e2fsck").empty() || which("resize2fs").empty())
+            throw std::runtime_error("e2fsck and resize2fs are required to grow a disk");
+        if (dry_run_skip("grow " + img.filename().string() + " of " + c.name + " to " + size)) return 0;
+        banner("storage grow · " + c.name);
+        info("extending image to " + size);
+        fs::resize_file(img, want);
+        CmdResult fsck = run_capture({"e2fsck", "-fy", img.string()}, "Checking ext4");
+        if (!fsck.ok()) throw std::runtime_error("e2fsck failed: " + trim(fsck.err.empty() ? fsck.out : fsck.err));
+        CmdResult resize = run_capture({"resize2fs", img.string()}, "Resizing ext4");
+        if (!resize.ok()) throw std::runtime_error("resize2fs failed: " + trim(resize.err.empty() ? resize.out : resize.err));
+        if (data) c.data_size = size;
+        else c.disk_size = size;
+        store.save(c);
+        ok("disk grown to " + size);
+        info("restart with: uml4t instance start " + c.name);
+        return 0;
+    }
+    throw std::runtime_error("unknown storage subcommand: " + sub);
+}
+
+// ---------------------------------------------------------------------------
 // entry point
 // ---------------------------------------------------------------------------
 static int cmd_ui(Store& store, const vector<string>& a) {
@@ -1248,8 +1500,19 @@ int main(int argc, char** argv) {
     }
     const string cmd = a[1];
     if (cmd == "-h" || cmd == "--help" || cmd == "help") {
-        if (a.size() >= 3) cli::print_help(cli::resolve(a[2]));
-        else usage();
+        if (a.size() >= 3) {
+            string key = a[2];
+            if (key == "config" || key == "profile" || key == "storage" ||
+                key == "backend" || key == "network") {
+                if (a.size() >= 4) {
+                    if (key == "network" && a[3] == "forward" && a.size() >= 5)
+                        key = "network-forward-" + a[4];
+                    else
+                        key = key + "-" + a[3];
+                }
+            }
+            cli::print_help(cli::resolve(key));
+        } else usage();
         return 0;
     }
     if (cmd == "-v" || cmd == "-V" || cmd == "--version" || cmd == "version") {
@@ -1293,6 +1556,9 @@ int main(int argc, char** argv) {
         if (canonical == "rename") return cmd_rename(store, a);
         if (canonical == "reset") return cmd_reset(store, a);
         if (canonical == "repair") return cmd_repair(store, a);
+        if (canonical == "export" || canonical == "import" ||
+            canonical == "backup" || canonical == "restore") return cmd_archive(store, a);
+        if (starts_with(canonical, "storage-")) return cmd_storage(store, a);
         if (canonical == "ui") return cmd_ui(store, a);
         if (canonical == "rm") return cmd_rm(store, a);
         if (starts_with(canonical, "config-")) return cmd_config(store, a);

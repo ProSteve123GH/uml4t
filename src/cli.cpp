@@ -174,9 +174,23 @@ std::string help_for(const std::string& c) {
     if (c == "profile-delete") return
         "Usage: uml4t profile delete <profile>\n"
         "Delete a saved profile.\n";
+    if (c == "export" || c == "backup") return
+        "Usage: uml4t instance " + c + " <name> [archive.tar.gz]\n"
+        "Write a tar.gz containing the config and ext4 disks.\n"
+        "With no archive path, writes under ~/.uml4t/exports or ~/.uml4t/backups.\n";
+    if (c == "import" || c == "restore") return
+        "Usage: uml4t instance " + c + " <archive.tar.gz> [--name <new>] [--force]\n"
+        "Restore an instance from an export or backup archive.\n";
+    if (c == "storage-usage") return
+        "Usage: uml4t storage usage [name]\n"
+        "Show store, base rootfs and per-instance disk usage. Use --json for automation.\n";
+    if (c == "storage-grow") return
+        "Usage: uml4t storage grow <name> <size> [--data]\n"
+        "Grow a stopped instance's root ext4 image (or --data for /data).\n"
+        "Example: uml4t storage grow dev 8G\n";
     if (c == "config" || c == "profile" || c == "network" || c == "storage" || c == "backend")
         return "Usage: uml4t " + c + " <subcommand>\n"
-               "This command group is planned for the 2.0 CLI rework.\n";
+               "Run `uml4t help " + c + "-<subcommand>` for details.\n";
     return "Usage: uml4t " + c + "\n";
 }
 
@@ -206,6 +220,10 @@ const std::vector<Command>& commands() {
         {"reset",    "instance", "",            "rebuild a rootfs"},
         {"repair",   "instance", "",            "repair guest init and ext4 problems"},
         {"rm",       "instance", "remove delete", "delete a container"},
+        {"export",   "instance", "",            "export an instance as tar.gz"},
+        {"import",   "instance", "",            "import an instance from tar.gz"},
+        {"backup",   "instance", "",            "create a timestamped backup"},
+        {"restore",  "instance", "",            "restore from a backup archive"},
         {"config-show",    "config", "show",              "show configuration"},
         {"config-edit",    "config", "edit",              "edit configuration"},
         {"config-get",     "config", "get",               "read one setting"},
@@ -226,7 +244,9 @@ const std::vector<Command>& commands() {
         {"network-forward-list","network", "list",   "list port forwards"},
         {"network-forward-rm", "network", "rm",      "remove a port forward"},
         {"network",  "network",  "",            "network inspection and forwards"},
-        {"storage",  "storage",  "",            "storage management (planned)"},
+        {"storage-usage", "storage", "usage",   "show store and instance disk usage"},
+        {"storage-grow",  "storage", "grow",    "grow an ext4 disk image"},
+        {"storage",  "storage",  "",            "storage management"},
         {"backend",  "backend",  "",            "execution backend selection (planned)"},
     };
     return table;
@@ -369,7 +389,7 @@ void print_usage() {
     std::printf("\nGroups:\n");
     std::printf("  %-34s %s\n", "instance", "container lifecycle (aliases work directly)");
     std::printf("  %-34s %s\n", "system", "setup, doctor, version");
-    std::printf("  %-34s %s\n", "config|profile|network|storage|backend", "planned for 2.0");
+    std::printf("  %-34s %s\n", "config|profile|network|storage|backend", "settings, presets, forwards, disks");
     std::printf("\nGlobal flags:\n");
     std::printf("  %-34s %s\n", "--help", "show this help");
     std::printf("  %-34s %s\n", "--version", "print version");
