@@ -560,6 +560,12 @@ std::vector<std::string> Store::kernel_argv(const Config& cfg) const {
     a.push_back("init=/init");
     a.push_back("stub_exe=" + stub_path().string());
     a.push_back("uml4t.hostname=" + (cfg.hostname.empty() ? detect_hostname() : cfg.hostname));
+    if (cfg.fast_io) {
+        // Opt-in marker for /init: it tries a noatime remount and puts apt's
+        // package cache in tmpfs. Journal-off is deliberately excluded. The
+        // UML kernel rejects noatime in rootflags, so it is not passed here.
+        a.push_back("uml4t.fast_io=1");
+    }
     if (cfg.network) {
         fs::path bess = runtime_dir(cfg.name) / "bess.sock";
         a.push_back("vec0:transport=bess,dst=" + bess.string() +

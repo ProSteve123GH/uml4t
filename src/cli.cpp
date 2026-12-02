@@ -73,7 +73,13 @@ std::string help_for(const std::string& c) {
         "  -d, --data <size>      optional second ext4 image at /data\n"
         "  -H, --hostname <name>  guest hostname (default: device model)\n"
         "  -p, --ssh-port <port>  host loopback port for guest SSH\n"
-        "      --no-network      boot without gvproxy networking\n";
+        "      --no-network      boot without gvproxy networking\n"
+        "      --profile <name>  start from a built-in or saved profile\n"
+        "      --fast-io         opt-in: noatime + apt cache in tmpfs\n"
+        "      --io-cache <mb>   host block cache hint (8-4096, default 128)\n"
+        "      --wizard          force the interactive create wizard\n"
+        "      --no-wizard       skip the wizard even on a terminal\n"
+        "  -y, --yes             accept wizard defaults without prompting\n";
     if (c == "list") return
         "Usage: uml4t instance list\n"
         "List containers with state, resources, disk usage and creation time.\n";

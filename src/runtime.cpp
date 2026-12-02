@@ -878,12 +878,15 @@ static bool stream_boot_log(const RuntimePaths& rp, uint64_t offset, int seconds
     while (Clock::now() < deadline) {
         string data = read_file(rp.logfile);
         if (data.size() > offset) {
-            std::fwrite(data.data() + offset, 1, data.size() - offset, stdout);
+            // Only inspect bytes written by this boot; the logfile is appended
+            // across restarts and may contain an older panic/login prompt.
+            string fresh = data.substr(offset);
+            std::fwrite(fresh.data(), 1, fresh.size(), stdout);
             std::fflush(stdout);
             offset = data.size();
-            printed += data.size();
-            if (data.find("default login:") != string::npos) { ready = true; break; }
-            if (data.find("Kernel panic") != string::npos) { panic = true; break; }
+            printed += fresh.size();
+            if (fresh.find("default login:") != string::npos) { ready = true; break; }
+            if (fresh.find("Kernel panic") != string::npos) { panic = true; break; }
         }
         usleep(120000);
     }
