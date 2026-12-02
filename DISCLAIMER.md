@@ -27,7 +27,7 @@ do not work here.
 | Topic | Reality |
 |---|---|
 | **Root privileges** | None. UML runs as your Termux app UID (`u0_a…`). No `sudo`, no real `chroot`, no host mount namespaces, no loop devices. Guest root is root only *inside* the UML kernel sandbox. |
-| **Host Docker / OCI** | **Does not work in Termux.** No host cgroups, namespaces, overlayfs or iptables. Docker can run *inside the guest*, where the UML kernel supplies those features, but it is still constrained by Android's process sandbox. |
+| **Host Docker / OCI** | **Does not work in Termux.** No host cgroups, namespaces, overlayfs or iptables. Docker *does* run inside the guest, where the UML kernel supplies those features; `dockerd` is auto-started on first use. It is still constrained by Android's process sandbox and is not a hardened OCI host. |
 | **Guest networking** | Enabled by default through `gvproxy`: `vec0` over BESS, DHCP/NAT on `192.168.127.0/24`, with DNS taken from the host's resolvers. No host root, TUN/TAP or proot is required. Use `--no-network` to disable. |
 | **Internet from guest** | Works through gvproxy's userspace NAT. `setup` needs internet on the host (Termux) to fetch the mirrored runtime assets; after boot the guest can use `apt` and Docker pulls. |
 | **SSH** | Dropbear listens on guest `:22`. The manager forwards a deterministic host loopback port (`22000–29999`) to it; `uml4t ssh <name>` uses that forward. The forward binds `127.0.0.1` only, and the default password is public. |

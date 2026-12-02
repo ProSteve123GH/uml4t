@@ -7,9 +7,9 @@ UML4T boots a real (downstream arm64) Linux kernel as an ordinary process, gives
 container its own sparse ext4 disk(s), a PTY console, a Unix control socket, a userspace
 network with NAT/DHCP, and a built-in Dropbear SSH server. No root, no proot, no QEMU.
 
-> ⚠️ **Host Docker on Termux is not supported.** Docker can run *inside the UML guest*,
-> where the guest kernel provides the cgroups/namespaces/overlayfs/netfilter features.
-> Read [DISCLAIMER.md](DISCLAIMER.md) before you start.
+> ℹ️ Docker cannot run on the **Termux host**, but it runs normally *inside the UML guest*,
+> where the guest kernel provides cgroups, namespaces, overlayfs and netfilter. `dockerd` is
+> auto-started on first use. Read [DISCLAIMER.md](DISCLAIMER.md) before you start.
 
 ---
 
@@ -26,6 +26,9 @@ network with NAT/DHCP, and a built-in Dropbear SSH server. No root, no proot, no
   No host root, TUN/TAP or proot required.
 - 🔐 **Built-in SSH**: Dropbear runs as `root`/`root` on guest `:22`; the manager forwards a
   host loopback port (`uml4t ssh <name>`) so external SSH clients can connect.
+- 🐳 **Docker inside the guest**: the CI kernel is built with the required cgroup v2,
+  overlayfs, veth/bridge and netfilter symbols. `dockerd` starts automatically on the first
+  `docker` command; no systemd needed.
 - 🎨 **Beautified CLI/TUI**: colors, box-drawing glyphs, arrows, badges and spinners;
   `--no-color` for dumb terminals.
 - 📺 **Live boot log streaming** on `run` until the login prompt appears.
@@ -148,11 +151,16 @@ cgroup v2). After booting a network-enabled guest:
 ```sh
 apt update
 apt install -y docker.io
-# There is no systemd here; start the daemon directly.
-dockerd >/var/log/dockerd.log 2>&1 &
 docker run --rm hello-world
+docker run -it --rm ubuntu:24.04 bash
 ```
 
+There is no systemd in the guest. `/init` installs a `docker` wrapper that starts `dockerd`
+on the first `docker` command and waits for `/var/run/docker.sock`, so no manual daemon
+start is required — even when Docker is installed after the guest has booted. If Docker is
+not installed yet, `docker` prints the `apt install` hint instead of failing.
+
+Docker is happiest with more RAM; create guests with `--mem 1G` or more for containers.
 This is a development sandbox, not a hardened OCI host. The host Termux environment still
 cannot run Docker directly.
 

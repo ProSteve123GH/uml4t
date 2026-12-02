@@ -33,9 +33,13 @@ Without our init there is no console login and no clean shutdown path.
 5. Generates Dropbear host keys on first boot and starts `dropbear -p 22` as root. The
    manager starts `gvproxy` before the guest and forwards a host loopback port to guest
    `:22` (`uml4t ssh <name>`).
-6. Prints a small colored banner with the hostname, network, architecture, CPU count and
+6. Installs a `docker` wrapper at `/usr/local/bin/docker`. On the first `docker` command it
+   starts `dockerd` (if Docker is installed) and waits for `/var/run/docker.sock`; if Docker
+   is absent it prints the install hint. No systemd is needed. When Docker is already
+   present at boot, `/init` starts the daemon proactively.
+7. Prints a small colored banner with the hostname, network, architecture, CPU count and
    memory.
-7. Runs `while :; do /sbin/agetty --noclear tty0 xterm-256color; sleep 1; done`.
+8. Runs `while :; do /sbin/agetty --noclear tty0 xterm-256color; sleep 1; done`.
    This mirrors an `/etc/inittab` `respawn` entry: **`exit` logs out and immediately shows a
    fresh `login:` prompt**; it does not terminate the guest. Only `poweroff -f` shuts down.
 
