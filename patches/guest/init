@@ -33,10 +33,93 @@ echo "$HOST" > /proc/sys/kernel/hostname 2>/dev/null
 grep -q "[[:space:]]$HOST\$" /etc/hosts 2>/dev/null || \
   echo "127.0.1.1 $HOST" >> /etc/hosts 2>/dev/null
 
+# The manager passes the host's IPv4 resolvers because Android has no
+# /etc/resolv.conf and gvproxy's built-in DNS cannot discover them.
+DNS=$(sed -n 's/.*uml4t\.dns=\([^ ]*\).*/\1/p' /proc/cmdline)
+write_resolv() {
+  : > /etc/resolv.conf
+  if [ -n "$DNS" ]; then
+    for ns in $(echo "$DNS" | tr ',' ' '); do
+      [ -n "$ns" ] && echo "nameserver $ns" >> /etc/resolv.conf
+    done
+  else
+    printf 'nameserver 8.8.8.8\nnameserver 8.8.4.4\n' >> /etc/resolv.conf
+  fi
+  # Fail over quickly instead of waiting five seconds on an unreachable NS.
+  echo "options timeout:1 attempts:2" >> /etc/resolv.conf
+}
+
+ip link set lo up 2>/dev/null
+write_resolv
+
 # Optional second disk (UML ubd1) becomes persistent /data.
 if [ -b /dev/ubdb ]; then
   mkdir -p /data
   mount -t ext4 /dev/ubdb /data 2>/dev/null && echo "  data disk mounted at /data"
+fi
+
+# --- userspace networking -------------------------------------------------
+# The manager starts gvproxy and passes vec0:transport=bess,... on the kernel
+# command line. BusyBox supplies ip/udhcpc because the Ubuntu base is minimal.
+if [ -e /sys/class/net/vec0 ]; then
+  ip link set vec0 up 2>/dev/null
+  cat >/run/udhcpc.script <<'EOF'
+#!/bin/sh
+case "$1" in
+  deconfig)
+    ip -4 addr flush dev "$interface" 2>/dev/null
+    ;;
+  bound|renew)
+    ip -4 addr flush dev "$interface" 2>/dev/null
+    # gvproxy's subnet is always 192.168.127.0/24. BusyBox versions disagree
+    # on whether $subnet is a prefix or a dotted mask, so do not use it.
+    ip -4 addr add "$ip/24" dev "$interface" 2>/dev/null
+    if [ -n "$router" ]; then
+      ip route replace default via "$router" dev "$interface" 2>/dev/null
+    fi
+    ;;
+esac
+exit 0
+EOF
+  chmod +x /run/udhcpc.script
+  if command -v udhcpc >/dev/null 2>&1; then
+    udhcpc -i vec0 -q -n -t 4 -T 1 -s /run/udhcpc.script >/run/udhcpc.log 2>&1 || true
+  fi
+  # gvproxy forwards SSH to its DeviceIP (192.168.127.2), so never keep a
+  # different DHCP address. Its default subnet is fixed; force that lease.
+  if ! ip -4 addr show dev vec0 2>/dev/null | grep -q 'inet 192\.168\.127\.2/'; then
+    ip -4 addr flush dev vec0 2>/dev/null
+    ip -4 addr add 192.168.127.2/24 dev vec0 2>/dev/null
+    ip route replace default via 192.168.127.1 dev vec0 2>/dev/null
+  fi
+  NETADDR=$(ip -4 addr show dev vec0 2>/dev/null | awk '/inet /{print $2; exit}')
+  echo "  network: ${NETADDR:-vec0 up (no lease)}"
+else
+  echo "  network: disabled"
+fi
+
+# --- sshd -----------------------------------------------------------------
+# Dropbear is baked into the base by setup; no systemd or package manager is
+# needed at boot. The manager forwards 127.0.0.1:<port> to this guest :22.
+if [ -x /usr/sbin/dropbear ] && [ -x /usr/bin/dropbearkey ]; then
+  mkdir -p /etc/dropbear /run
+  [ -s /etc/dropbear/dropbear_ed25519_host_key ] || \
+    dropbearkey -t ed25519 -f /etc/dropbear/dropbear_ed25519_host_key >/dev/null 2>&1
+  [ -s /etc/dropbear/dropbear_rsa_host_key ] || \
+    dropbearkey -t rsa -s 2048 -f /etc/dropbear/dropbear_rsa_host_key >/dev/null 2>&1
+  if [ -s /etc/dropbear/dropbear_ed25519_host_key ] && \
+     [ -s /etc/dropbear/dropbear_rsa_host_key ]; then
+    (
+      while :; do
+        /usr/sbin/dropbear -F -p 22 \
+          -r /etc/dropbear/dropbear_ed25519_host_key \
+          -r /etc/dropbear/dropbear_rsa_host_key \
+          -P /run/dropbear.pid -E >>/run/dropbear.log 2>&1
+        sleep 1
+      done
+    ) &
+    echo "  ssh: root@guest port 22 (password: root)"
+  fi
 fi
 
 memtotal() {

@@ -1,0 +1,403 @@
+name: runtime-assets
+
+# Build the arm64 UML kernel and publish the complete runtime payload to a
+# separate, non-stable release tag. The normal release (v*) contains only the
+# uml4t binary and SHA256SUMS; this tag is persistent storage and a mirror for
+# the kernel, loader, Ubuntu base, gvproxy and guest SSH/network support.
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [termux]
+    paths:
+      - ".github/workflows/runtime-assets.yml"
+      - "ci/kernel/**"
+
+permissions:
+  contents: write
+
+env:
+  KSRC: https://github.com/Raymer8639/linux-um-arm64
+  KERNEL_COMMIT: "169b17ff3f66d507cb137b770ceb1fd9f4547a32"
+  # Keep the kernel version/identity reproducible.
+  KBUILD_BUILD_TIMESTAMP: "Thu Oct 23 23:21:58 UTC 2026"
+  KBUILD_BUILD_USER: uml4t
+  KBUILD_BUILD_HOST: ci.runtime-assets
+  UBUNTU_URL: "https://cdimage.ubuntu.com/ubuntu-base/releases/26.04/release/ubuntu-base-26.04.1-base-arm64.tar.gz"
+  UBUNTU_SHA: "5a1906794ced63a71a8119c3f211ef5f0bbe0a243001b4bbd41fdf80c5b219fd"
+  GVPROXY_URL: "https://github.com/containers/gvisor-tap-vsock/releases/download/v0.9.0/gvproxy-linux-arm64"
+  GVPROXY_SHA: "c1ea864636182a774235c8866c70f2a0223dfcd4f08d24e37a7e82d9882beb9c"
+  BUSYBOX_URL: "https://ports.ubuntu.com/ubuntu-ports/pool/main/b/busybox/busybox-static_1.37.0-7ubuntu1_arm64.deb"
+  BUSYBOX_SHA: "fcf50794faf920455895d7ef103d1c54b9ebf7f18d2e52982dbf3903b7769592"
+  DROPBEAR_URL: "https://ports.ubuntu.com/ubuntu-ports/pool/universe/d/dropbear/dropbear-bin_2025.89-1_arm64.deb"
+  DROPBEAR_SHA: "0c1b43846ca05e78fb605a20a47fb01fb154755aed0bfbf1e945ae40bf0ddf3a"
+  TOMCRYPT_URL: "https://ports.ubuntu.com/ubuntu-ports/pool/universe/libt/libtomcrypt/libtomcrypt1_1.18.2+dfsg-7build2_arm64.deb"
+  TOMCRYPT_SHA: "91c4dcb75d3083789a73d6113c44e20b6567d6528a760817cf6bafd20fabff6d"
+  TOMMATH_URL: "https://ports.ubuntu.com/ubuntu-ports/pool/universe/libt/libtommath/libtommath1_1.3.0-1build1_arm64.deb"
+  TOMMATH_SHA: "98c56eb4fe03012097e5dbcd11b8ee0501baebdceb6ab2d1159b991819ceba3c"
+
+jobs:
+  kernel:
+    # UML is a normal Linux process, but this is a cross-compile: the official
+    # NDK ships x86_64 host tools and the aarch64 kernel is never executed here.
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Clone pinned arm64 UML source
+        run: |
+          set -euo pipefail
+          git clone --filter=blob:none "$KSRC" "$RUNNER_TEMP/ksrc"
+          git -C "$RUNNER_TEMP/ksrc" fetch --no-tags origin \
+            "+refs/heads/*:refs/remotes/origin/*" 2>/dev/null || true
+          if ! git -C "$RUNNER_TEMP/ksrc" cat-file -e "$KERNEL_COMMIT^{commit}" 2>/dev/null; then
+            git -C "$RUNNER_TEMP/ksrc" fetch origin "$KERNEL_COMMIT"
+          fi
+          git -C "$RUNNER_TEMP/ksrc" checkout "$KERNEL_COMMIT"
+          git -C "$RUNNER_TEMP/ksrc" log --oneline -1
+
+      - name: Base config + Docker/network symbols
+        working-directory: ${{ runner.temp }}/ksrc
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/out"
+          cp "$GITHUB_WORKSPACE/ci/kernel/cfg-smp.txt" "$RUNNER_TEMP/out/.config"
+          # The pinned upstream config is already Docker-capable for the
+          # overlay2 + cgroup v2 + bridge/veth path.  The symbols below close
+          # the remaining gaps for iptables-nft/legacy, nftables, ipset/ipvs,
+          # IPv6 NAT, bridge filtering, overlay networks and tc so a stock
+          # Ubuntu 26.04 Docker install can create networks and publish ports
+          # without "extension not found" errors.
+          scripts/config --file "$RUNNER_TEMP/out/.config" \
+            -e CONFIG_CPUSETS -e CONFIG_BLK_CGROUP \
+            -e CONFIG_BLK_DEV_THROTTLING -e CONFIG_MODULES \
+            -e CONFIG_STATIC_LINK -e CONFIG_UML_NET_VECTOR \
+            -e CONFIG_NET_9P -e CONFIG_9P_FS \
+            -e CONFIG_BRIDGE -e CONFIG_VETH -e CONFIG_OVERLAY_FS \
+            -e CONFIG_DUMMY -e CONFIG_IFB -e CONFIG_TUN \
+            -e CONFIG_MACVLAN -e CONFIG_IPVLAN -e CONFIG_VXLAN \
+            -e CONFIG_GENEVE -e CONFIG_VLAN_8021Q \
+            -e CONFIG_BRIDGE_VLAN_FILTERING \
+            -e CONFIG_NF_CONNTRACK -e CONFIG_NF_NAT \
+            -e CONFIG_NF_CONNTRACK_MARK -e CONFIG_NF_CONNTRACK_EVENTS \
+            -e CONFIG_NF_CONNTRACK_TIMEOUT -e CONFIG_NF_CONNTRACK_ZONES \
+            -e CONFIG_NF_CONNTRACK_LABELS -e CONFIG_NF_CONNTRACK_FTP \
+            -e CONFIG_NF_CONNTRACK_IRC -e CONFIG_NF_CONNTRACK_TFTP \
+            -e CONFIG_NF_CONNTRACK_SIP -e CONFIG_NF_CONNTRACK_PPTP \
+            -e CONFIG_NF_LOG_SYSLOG \
+            -e CONFIG_IP_NF_IPTABLES -e CONFIG_IP_NF_FILTER \
+            -e CONFIG_IP_NF_NAT -e CONFIG_IP_NF_MANGLE -e CONFIG_IP_NF_RAW \
+            -e CONFIG_IP_NF_TARGET_MASQUERADE -e CONFIG_IP_NF_TARGET_REJECT \
+            -e CONFIG_IP_NF_TARGET_SYNPROXY -e CONFIG_IP_NF_TARGET_REDIRECT \
+            -e CONFIG_IP_NF_TARGET_NETMAP \
+            -e CONFIG_IP_NF_ARPTABLES -e CONFIG_IP_NF_ARPFILTER \
+            -e CONFIG_IP_NF_ARP_MANGLE \
+            -e CONFIG_IP6_NF_IPTABLES -e CONFIG_IP6_NF_FILTER \
+            -e CONFIG_IP6_NF_NAT -e CONFIG_IP6_NF_MANGLE -e CONFIG_IP6_NF_RAW \
+            -e CONFIG_IP6_NF_TARGET_MASQUERADE -e CONFIG_IP6_NF_TARGET_REJECT \
+            -e CONFIG_IP6_NF_TARGET_SYNPROXY -e CONFIG_IP6_NF_TARGET_NPT \
+            -e CONFIG_NF_TABLES -e CONFIG_NF_TABLES_INET \
+            -e CONFIG_NF_TABLES_IPV4 -e CONFIG_NF_TABLES_IPV6 \
+            -e CONFIG_NF_TABLES_ARP -e CONFIG_NF_TABLES_NETDEV \
+            -e CONFIG_NF_TABLES_BRIDGE -e CONFIG_NF_CONNTRACK_BRIDGE \
+            -e CONFIG_NFT_CT -e CONFIG_NFT_NAT -e CONFIG_NFT_MASQ \
+            -e CONFIG_NFT_REDIR -e CONFIG_NFT_REJECT \
+            -e CONFIG_NFT_REJECT_INET -e CONFIG_NFT_REJECT_IPV4 \
+            -e CONFIG_NFT_REJECT_IPV6 -e CONFIG_NFT_REJECT_NETDEV \
+            -e CONFIG_NFT_COMPAT -e CONFIG_NETFILTER_XTABLES \
+            -e CONFIG_NETFILTER_XTABLES_LEGACY \
+            -e CONFIG_NETFILTER_XT_MARK -e CONFIG_NETFILTER_XT_CONNMARK \
+            -e CONFIG_NETFILTER_XT_NAT \
+            -e CONFIG_NETFILTER_XT_TARGET_CHECKSUM \
+            -e CONFIG_NETFILTER_XT_TARGET_CLASSIFY \
+            -e CONFIG_NETFILTER_XT_TARGET_CT \
+            -e CONFIG_NETFILTER_XT_TARGET_LOG \
+            -e CONFIG_NETFILTER_XT_TARGET_MARK \
+            -e CONFIG_NETFILTER_XT_TARGET_MASQUERADE \
+            -e CONFIG_NETFILTER_XT_TARGET_NFLOG \
+            -e CONFIG_NETFILTER_XT_TARGET_NOTRACK \
+            -e CONFIG_NETFILTER_XT_TARGET_RATEEST \
+            -e CONFIG_NETFILTER_XT_TARGET_REDIRECT \
+            -e CONFIG_NETFILTER_XT_TARGET_TCPMSS \
+            -e CONFIG_NETFILTER_XT_TARGET_TPROXY \
+            -e CONFIG_NETFILTER_XT_MATCH_ADDRTYPE \
+            -e CONFIG_NETFILTER_XT_MATCH_COMMENT \
+            -e CONFIG_NETFILTER_XT_MATCH_CONNBYTES \
+            -e CONFIG_NETFILTER_XT_MATCH_CONNLIMIT \
+            -e CONFIG_NETFILTER_XT_MATCH_CONNMARK \
+            -e CONFIG_NETFILTER_XT_MATCH_CONNTRACK \
+            -e CONFIG_NETFILTER_XT_MATCH_HASHLIMIT \
+            -e CONFIG_NETFILTER_XT_MATCH_HELPER \
+            -e CONFIG_NETFILTER_XT_MATCH_IPRANGE \
+            -e CONFIG_NETFILTER_XT_MATCH_LENGTH \
+            -e CONFIG_NETFILTER_XT_MATCH_LIMIT \
+            -e CONFIG_NETFILTER_XT_MATCH_MAC \
+            -e CONFIG_NETFILTER_XT_MATCH_MULTIPORT \
+            -e CONFIG_NETFILTER_XT_MATCH_OWNER \
+            -e CONFIG_NETFILTER_XT_MATCH_PHYSDEV \
+            -e CONFIG_NETFILTER_XT_MATCH_PKTTYPE \
+            -e CONFIG_NETFILTER_XT_MATCH_POLICY \
+            -e CONFIG_NETFILTER_XT_MATCH_QUOTA \
+            -e CONFIG_NETFILTER_XT_MATCH_RATEEST \
+            -e CONFIG_NETFILTER_XT_MATCH_REALM \
+            -e CONFIG_NETFILTER_XT_MATCH_RECENT \
+            -e CONFIG_NETFILTER_XT_MATCH_SCTP \
+            -e CONFIG_NETFILTER_XT_MATCH_SOCKET \
+            -e CONFIG_NETFILTER_XT_MATCH_STATE \
+            -e CONFIG_NETFILTER_XT_MATCH_STATISTIC \
+            -e CONFIG_NETFILTER_XT_MATCH_STRING \
+            -e CONFIG_NETFILTER_XT_MATCH_TCPMSS \
+            -e CONFIG_NETFILTER_XT_MATCH_TIME \
+            -e CONFIG_NETFILTER_XT_MATCH_U32 \
+            -e CONFIG_BRIDGE_NF_EBTABLES -e CONFIG_BRIDGE_EBT_BROUTE \
+            -e CONFIG_BRIDGE_EBT_T_FILTER -e CONFIG_BRIDGE_EBT_T_NAT \
+            -e CONFIG_BRIDGE_EBT_ARP -e CONFIG_BRIDGE_EBT_IP \
+            -e CONFIG_BRIDGE_EBT_IP6 -e CONFIG_BRIDGE_EBT_LIMIT \
+            -e CONFIG_BRIDGE_EBT_MARK -e CONFIG_BRIDGE_EBT_PKTTYPE \
+            -e CONFIG_BRIDGE_EBT_VLAN -e CONFIG_BRIDGE_EBT_DNAT \
+            -e CONFIG_BRIDGE_EBT_SNAT -e CONFIG_BRIDGE_EBT_REDIRECT \
+            -e CONFIG_BRIDGE_EBT_LOG -e CONFIG_BRIDGE_EBT_NFLOG \
+            -e CONFIG_IP_SET -e CONFIG_NETFILTER_XT_SET \
+            -e CONFIG_IP_SET_BITMAP_IP -e CONFIG_IP_SET_BITMAP_PORT \
+            -e CONFIG_IP_SET_HASH_IP -e CONFIG_IP_SET_HASH_NET \
+            -e CONFIG_IP_SET_HASH_NETPORT -e CONFIG_IP_SET_HASH_NETIFACE \
+            -e CONFIG_IP_SET_HASH_MAC -e CONFIG_IP_SET_HASH_IPPORT \
+            -e CONFIG_IP_SET_HASH_IPPORTIP -e CONFIG_IP_SET_LIST_SET \
+            -e CONFIG_IP_VS -e CONFIG_IP_VS_NFCT -e CONFIG_IP_VS_IPV6 \
+            -e CONFIG_IP_VS_PROTO_TCP -e CONFIG_IP_VS_PROTO_UDP \
+            -e CONFIG_IP_VS_PROTO_SCTP -e CONFIG_IP_VS_RR \
+            -e CONFIG_IP_VS_WRR -e CONFIG_IP_VS_LC \
+            -e CONFIG_NETFILTER_XT_MATCH_IPVS \
+            -e CONFIG_NET_SCHED -e CONFIG_NET_CLS_ACT -e CONFIG_NET_CLS_U32 \
+            -e CONFIG_NET_CLS_FW -e CONFIG_NET_CLS_BASIC \
+            -e CONFIG_NET_CLS_FLOWER -e CONFIG_NET_CLS_MATCHALL \
+            -e CONFIG_NET_CLS_CGROUP -e CONFIG_NETPRIO_CGROUP \
+            -e CONFIG_NET_SCH_INGRESS -e CONFIG_NET_SCH_HTB \
+            -e CONFIG_NET_SCH_FQ_CODEL -e CONFIG_NET_SCH_FQ \
+            -e CONFIG_NET_SCH_PRIO -e CONFIG_NET_SCH_TBF \
+            -e CONFIG_NET_SCH_SFQ -e CONFIG_NET_SCH_NETEM \
+            -e CONFIG_NET_ACT_GACT -e CONFIG_NET_ACT_POLICE \
+            -e CONFIG_NET_ACT_SIMP -e CONFIG_NET_ACT_VLAN \
+            -e CONFIG_NET_ACT_MIRRED -e CONFIG_NET_ACT_SKBEDIT \
+            -e CONFIG_NET_ACT_CSUM -e CONFIG_NET_ACT_CT
+
+      - name: Install NDK r29
+        run: |
+          set -euo pipefail
+          curl -fsSL -o "$RUNNER_TEMP/ndk.zip" \
+            https://dl.google.com/android/repository/android-ndk-r29-linux.zip
+          unzip -q "$RUNNER_TEMP/ndk.zip" -d "$RUNNER_TEMP/ndk"
+          echo "NDK=$RUNNER_TEMP/ndk/android-ndk-r29/toolchains/llvm/prebuilt/linux-x86_64" >> "$GITHUB_ENV"
+
+      - name: olddefconfig + verify Docker symbols
+        working-directory: ${{ runner.temp }}/ksrc
+        run: |
+          set -euo pipefail
+          make ARCH=um SUBARCH=arm64 O="$RUNNER_TEMP/out" \
+            HOSTCC=gcc HOSTCXX=g++ CC=gcc olddefconfig
+          missing=0
+          for s in \
+            CPUSETS BLK_CGROUP BLK_DEV_THROTTLING MODULES SMP \
+            OVERLAY_FS BRIDGE VETH DUMMY MACVLAN IPVLAN VXLAN GENEVE \
+            NF_CONNTRACK NF_NAT NF_TABLES NF_TABLES_INET NF_TABLES_IPV4 \
+            NF_TABLES_IPV6 NF_TABLES_BRIDGE NF_TABLES_NETDEV \
+            NFT_CT NFT_NAT NFT_MASQ NFT_REDIR NFT_REJECT NFT_COMPAT \
+            NETFILTER_XTABLES NETFILTER_XT_MARK NETFILTER_XT_NAT \
+            NETFILTER_XT_MATCH_ADDRTYPE NETFILTER_XT_MATCH_CONNTRACK \
+            NETFILTER_XT_MATCH_STATE NETFILTER_XT_MATCH_MULTIPORT \
+            NETFILTER_XT_MATCH_COMMENT NETFILTER_XT_MATCH_IPRANGE \
+            NETFILTER_XT_MATCH_MAC NETFILTER_XT_MATCH_OWNER \
+            NETFILTER_XT_MATCH_PHYSDEV NETFILTER_XT_MATCH_PKTTYPE \
+            NETFILTER_XT_MATCH_TCPMSS \
+            NETFILTER_XT_TARGET_CHECKSUM NETFILTER_XT_TARGET_LOG \
+            NETFILTER_XT_TARGET_REDIRECT NETFILTER_XT_TARGET_MASQUERADE \
+            NETFILTER_XT_TARGET_TPROXY \
+            IP_NF_IPTABLES IP_NF_FILTER IP_NF_NAT IP_NF_MANGLE IP_NF_RAW \
+            IP_NF_TARGET_MASQUERADE IP_NF_TARGET_REJECT \
+            IP6_NF_IPTABLES IP6_NF_FILTER IP6_NF_NAT \
+            IP6_NF_TARGET_MASQUERADE IP6_NF_TARGET_REJECT \
+            BRIDGE_NF_EBTABLES BRIDGE_EBT_BROUTE BRIDGE_EBT_T_FILTER \
+            BRIDGE_EBT_T_NAT BRIDGE_EBT_DNAT BRIDGE_EBT_SNAT \
+            IP_SET IP_SET_HASH_IP IP_SET_HASH_NET NETFILTER_XT_SET \
+            IP_VS IP_VS_NFCT IP_VS_PROTO_TCP IP_VS_PROTO_UDP IP_VS_RR \
+            NETFILTER_XT_MATCH_IPVS NET_SCHED NET_CLS_ACT NET_CLS_U32 NET_CLS_FW \
+            NET_SCH_INGRESS NET_SCH_HTB NET_ACT_GACT NET_ACT_MIRRED; do
+            if ! grep -qE "^CONFIG_${s}=[ym]$" "$RUNNER_TEMP/out/.config"; then
+              echo "::error::required Docker symbol CONFIG_${s} is missing after olddefconfig"
+              missing=1
+            fi
+          done
+          if [ "$missing" -ne 0 ]; then
+            exit 1
+          fi
+          echo "all Docker/netfilter symbols resolved"
+
+      - name: Make kconfig version probes NDK-tolerant
+        working-directory: ${{ runner.temp }}/ksrc
+        run: |
+          set -euo pipefail
+          for f in scripts/cc-version.sh scripts/as-version.sh scripts/ld-version.sh; do
+            if [ -f "$f" ]; then
+              printf '#!/bin/sh\necho clang 18 0 3\n' > "$f"
+              chmod +x "$f"
+            fi
+          done
+
+      - name: syncconfig
+        working-directory: ${{ runner.temp }}/ksrc
+        run: |
+          make ARCH=um SUBARCH=arm64 O="$RUNNER_TEMP/out" \
+            HOSTCC=gcc HOSTCXX=g++ CC=gcc syncconfig
+
+      - name: Build kernel + stub
+        working-directory: ${{ runner.temp }}/ksrc
+        run: |
+          set -euo pipefail
+          make ARCH=um SUBARCH=arm64 O="$RUNNER_TEMP/out" \
+            HOSTCC=gcc HOSTCXX=g++ \
+            CC="$NDK/bin/clang --target=aarch64-linux-android30" \
+            LD="$NDK/bin/ld.lld" AR="$NDK/bin/llvm-ar" NM="$NDK/bin/llvm-nm" \
+            OBJCOPY="$NDK/bin/llvm-objcopy" OBJDUMP="$NDK/bin/llvm-objdump" \
+            READELF="$NDK/bin/llvm-readelf" STRIP="$NDK/bin/llvm-strip" \
+            LLVM_IAS=1 CLANG_TARGET_FLAGS=aarch64-linux-android30 \
+            -j"$(nproc)" 2>&1 | tee build.log
+          test -f "$RUNNER_TEMP/out/linux"
+
+      - name: Collect kernel artifacts
+        if: always()
+        working-directory: ${{ runner.temp }}
+        run: |
+          set -euo pipefail
+          mkdir -p artifacts
+          if [ -f out/linux ]; then
+            cp out/linux artifacts/linux-bionic
+            "$NDK/bin/llvm-strip" --strip-debug artifacts/linux-bionic || true
+          else
+            echo "kernel build did not produce out/linux" >&2
+          fi
+          STUB="$RUNNER_TEMP/out/arch/um/kernel/skas/stub_exe"
+          if [ -f "$STUB" ]; then
+            cp "$STUB" artifacts/stub_exe
+          else
+            echo "WARNING: stub_exe not at the pinned path" >&2
+            find "$RUNNER_TEMP/out" ksrc -name stub_exe -type f 2>/dev/null | head -1 \
+              | { read -r f; [ -n "$f" ] && cp "$f" artifacts/stub_exe; }
+          fi
+          cp ksrc/build.log artifacts/ 2>/dev/null || true
+          (cd artifacts && sha256sum linux-bionic stub_exe > SHA256SUMS 2>/dev/null || true)
+          ls -la artifacts
+
+      - name: Upload kernel artifact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: uml4t-runtime-kernel
+          path: ${{ runner.temp }}/artifacts/*
+          if-no-files-found: error
+
+  publish:
+    needs: kernel
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Download kernel artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: uml4t-runtime-kernel
+          path: kernel
+
+      - name: Assemble runtime mirror
+        run: |
+          set -euo pipefail
+          test -f kernel/linux-bionic
+          test -f kernel/stub_exe
+          mkdir -p dist stage
+
+          cp kernel/linux-bionic dist/linux-bionic
+          cp kernel/stub_exe dist/stub_exe
+          chmod 0755 dist/linux-bionic dist/stub_exe
+
+          echo "downloading gvproxy"
+          curl -fsSL -o dist/gvproxy-linux-arm64 "$GVPROXY_URL"
+          echo "$GVPROXY_SHA  dist/gvproxy-linux-arm64" | sha256sum -c -
+          chmod 0755 dist/gvproxy-linux-arm64
+
+          echo "downloading Ubuntu base mirror"
+          curl -fsSL -o dist/ubuntu-base-26.04.1-base-arm64.tar.gz "$UBUNTU_URL"
+          echo "$UBUNTU_SHA  dist/ubuntu-base-26.04.1-base-arm64.tar.gz" | sha256sum -c -
+
+          echo "building guest support archive"
+          curl -fsSL -o "$RUNNER_TEMP/busybox.deb" "$BUSYBOX_URL"
+          echo "$BUSYBOX_SHA  $RUNNER_TEMP/busybox.deb" | sha256sum -c -
+          curl -fsSL -o "$RUNNER_TEMP/dropbear.deb" "$DROPBEAR_URL"
+          echo "$DROPBEAR_SHA  $RUNNER_TEMP/dropbear.deb" | sha256sum -c -
+          curl -fsSL -o "$RUNNER_TEMP/libtomcrypt1.deb" "$TOMCRYPT_URL"
+          echo "$TOMCRYPT_SHA  $RUNNER_TEMP/libtomcrypt1.deb" | sha256sum -c -
+          curl -fsSL -o "$RUNNER_TEMP/libtommath1.deb" "$TOMMATH_URL"
+          echo "$TOMMATH_SHA  $RUNNER_TEMP/libtommath1.deb" | sha256sum -c -
+
+          for deb in "$RUNNER_TEMP"/*.deb; do
+            dpkg-deb -x "$deb" stage
+          done
+          rm -rf stage/usr/share/doc stage/usr/share/man stage/usr/share/lintian
+          mkdir -p stage/usr/local/bin stage/usr/local/sbin
+          cp stage/usr/bin/busybox stage/usr/local/bin/busybox
+          chmod 0755 stage/usr/local/bin/busybox
+          rm -f stage/usr/bin/busybox stage/usr/bin/static-sh
+
+          # BusyBox ip/udhcpc for /init before iproute2 is installed. Prefer
+          # the real tools once a package (e.g. Docker's iproute2) provides
+          # them, so the wrappers never shadow the distro binaries.
+          printf '%s\n' \
+            '#!/bin/sh' \
+            '[ -x /usr/sbin/ip ] && exec /usr/sbin/ip "$@"' \
+            'exec /usr/local/bin/busybox ip "$@"' \
+            > stage/usr/local/sbin/ip
+          printf '%s\n' \
+            '#!/bin/sh' \
+            '[ -x /usr/sbin/udhcpc ] && exec /usr/sbin/udhcpc "$@"' \
+            '[ -x /sbin/udhcpc ] && exec /sbin/udhcpc "$@"' \
+            'exec /usr/local/bin/busybox udhcpc "$@"' \
+            > stage/usr/local/sbin/udhcpc
+          chmod 0755 stage/usr/local/sbin/ip stage/usr/local/sbin/udhcpc
+          ln -sf busybox stage/usr/local/bin/nc
+          ln -sf busybox stage/usr/local/bin/wget
+          # Friendly sshd name for Dropbear; init starts /usr/sbin/dropbear.
+          # Keep every support symlink relative so it resolves in the rootfs
+          # and inside the ext4 image alike.
+          ln -sf ../../sbin/dropbear stage/usr/local/sbin/sshd
+          ln -sf ../../bin/dropbearkey stage/usr/local/bin/dropbearkey
+
+          tar -czf dist/guest-support.tar.gz -C stage .
+          (cd dist && sha256sum \
+            linux-bionic stub_exe gvproxy-linux-arm64 \
+            ubuntu-base-26.04.1-base-arm64.tar.gz guest-support.tar.gz > SHA256SUMS)
+          cat dist/SHA256SUMS
+          ls -lh dist
+
+      - name: Publish runtime-assets (not the stable release)
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: runtime-assets
+          name: Runtime assets (kernel + mirror)
+          body: |
+            Persistent, non-stable storage for the UML runtime payload.
+
+            Contains the CI-built arm64 UML kernel and `stub_exe`, the Ubuntu
+            26.04.1 base mirror, gvproxy v0.9.0, and the guest BusyBox +
+            Dropbear support archive. `SHA256SUMS` is the manifest used by
+            `uml4t setup`.
+
+            The normal stable release contains only the `uml4t` binary and its
+            checksum.
+          files: |
+            dist/linux-bionic
+            dist/stub_exe
+            dist/gvproxy-linux-arm64
+            dist/ubuntu-base-26.04.1-base-arm64.tar.gz
+            dist/guest-support.tar.gz
+            dist/SHA256SUMS
+          make_latest: false
+          generate_release_notes: false

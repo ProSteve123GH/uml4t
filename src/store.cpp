@@ -1,9 +1,11 @@
 #include "store.hpp"
+#include "runtime.hpp"
 
 #include <algorithm>
 #include <cctype>
 #include <cstdlib>
 #include <fstream>
+#include <sstream>
 #include <set>
 #include <stdexcept>
 #include <sys/stat.h>
@@ -14,20 +16,21 @@
 using std::string;
 using std::vector;
 
-static const char* BASE_TAG = "ubuntu-26.04.1";
-static const char* KERNEL_URL =
-    "https://github.com/michaelamoetoevsky/uml4termux/releases/download/v0.5.0/linux-bionic";
-static const char* KERNEL_SHA =
-    "6970ada592e49c03f90e1b422ffb38ea0ceced9d9d1de1c5120542126a426c02";
-static const char* STUB_URL =
-    "https://github.com/michaelamoetoevsky/uml4termux/releases/download/v0.5.0/stub_exe";
-static const char* STUB_SHA =
-    "731c48d5bf42ef25e26625af6a02627a5d658bf9f67d6f7fc443d6d644d6e52e";
-static const char* UBUNTU_URL =
-    "https://cdimage.ubuntu.com/ubuntu-base/releases/26.04/release/"
-    "ubuntu-base-26.04.1-base-arm64.tar.gz";
-static const char* UBUNTU_SHA =
-    "5a1906794ced63a71a8119c3f211ef5f0bbe0a243001b4bbd41fdf80c5b219fd";
+static const char* BASE_TAG = "ubuntu-26.04.1-net2";
+
+// Kernel, loader, rootfs mirror, userspace network stack and guest support
+// files live in their own GitHub release. That keeps the normal "latest"
+// release small and makes the runtime payload independently replaceable.
+// A SHA256SUMS asset in the same release is the manifest for all of them.
+static const char* ASSETS_TAG = "runtime-assets";
+static const char* ASSETS_BASE =
+    "https://github.com/ProSteve123GH/uml4t/releases/download/runtime-assets/";
+static const char* MANIFEST_ASSET = "SHA256SUMS";
+static const char* KERNEL_ASSET = "linux-bionic";
+static const char* STUB_ASSET = "stub_exe";
+static const char* GVPROXY_ASSET = "gvproxy-linux-arm64";
+static const char* UBUNTU_ASSET = "ubuntu-base-26.04.1-base-arm64.tar.gz";
+static const char* SUPPORT_ASSET = "guest-support.tar.gz";
 
 // Default guest credential: root / root. The guest is a single-user dev
 // environment; change it inside with `passwd`. See DISCLAIMER.md.
@@ -77,6 +80,63 @@ static void download(const string& url, const fs::path& dest, const string& sha,
     ok(label + " verified");
 }
 
+static string asset_url(const string& name) {
+    return string(ASSETS_BASE) + name;
+}
+
+// Refresh SHA256SUMS from the runtime-assets release. If the network is down
+// but an earlier manifest is cached, keep using it so an installed setup can
+// still be repaired and verified offline.
+static void refresh_manifest(const fs::path& dest) {
+    fs::path part = dest;
+    part += ".part";
+    std::error_code ec;
+    fs::remove(part, ec);
+    int rc = run_inherit({"curl", "-fsSL", "--retry", "3",
+                          "-o", part.string(), asset_url(MANIFEST_ASSET)});
+    if (rc == 0 && fs::exists(part) && ::file_size(part) > 0) {
+        fs::rename(part, dest, ec);
+        if (ec) throw std::runtime_error("cannot store runtime asset manifest");
+        return;
+    }
+    fs::remove(part, ec);
+    if (fs::exists(dest)) {
+        warn("cannot refresh runtime asset manifest; using cached copy");
+        return;
+    }
+    throw std::runtime_error(
+        "cannot download the runtime asset manifest from the " +
+        string(ASSETS_TAG) + " release");
+}
+
+static string manifest_sha(const fs::path& manifest, const string& name) {
+    bool found = false;
+    string data = read_file(manifest, &found);
+    if (!found) return "";
+    for (const string& raw : split(data, '\n')) {
+        std::istringstream in(trim(raw));
+        string sha, file;
+        if (!(in >> sha >> file)) continue;
+        if (!file.empty() && file[0] == '*') file.erase(0, 1);
+        auto slash = file.find_last_of('/');
+        if (slash != string::npos) file = file.substr(slash + 1);
+        if (file == name) {
+            std::transform(sha.begin(), sha.end(), sha.begin(),
+                           [](unsigned char c) { return std::tolower(c); });
+            return sha;
+        }
+    }
+    return "";
+}
+
+static void download_asset(const fs::path& manifest, const string& name,
+                           const fs::path& dest, const string& label) {
+    string sha = manifest_sha(manifest, name);
+    if (sha.empty())
+        throw std::runtime_error("runtime asset manifest has no entry for " + name);
+    download(asset_url(name), dest, sha, label);
+}
+
 static void fix_hardlinks(const fs::path& tar_path, const fs::path& rootfs) {
     CmdResult r = run_capture({"tar", "-tvzf", tar_path.string()},
                               "Resolving hardlinks (Android blocks them)");
@@ -92,10 +152,22 @@ static void fix_hardlinks(const fs::path& tar_path, const fs::path& rootfs) {
         string path = trim(left.substr(sp + 1));
         if (path.empty() || target.empty()) continue;
         fs::path dst = rootfs / path;
+        if (!target.empty() && target[0] == '/') target.erase(0, 1);
         std::error_code ec;
         ensure_dir(dst.parent_path());
         fs::remove(dst, ec);
-        fs::create_symlink("/" + target, dst, ec);
+        // Keep the replacement link relative so it resolves inside the rootfs
+        // both on the host and after mke2fs copies it into the guest image.
+        fs::path parent_rel = fs::relative(dst.parent_path(), rootfs, ec);
+        if (ec) throw std::runtime_error("cannot resolve " + path);
+        std::string up;
+        if (parent_rel != ".") {
+            for (const auto& part : parent_rel) {
+                (void)part;
+                up += "../";
+            }
+        }
+        fs::create_symlink(up + target, dst, ec);
         if (ec) throw std::runtime_error("cannot create symlink for " + path);
         ++made;
     }
@@ -124,6 +196,26 @@ static bool set_root_password(const fs::path& rootfs) {
     return write_file(shadow, out, 0600);
 }
 
+// The minimal Ubuntu base has no iproute2, DHCP client or sshd. The
+// guest-support archive (built in CI from pinned Ubuntu packages) adds a
+// static BusyBox plus Dropbear and its small library dependencies.
+static void install_guest_support(const fs::path& rootfs, const fs::path& tar) {
+    CmdResult x = run_capture({"tar", "-xzf", tar.string(), "-C", rootfs.string(),
+                               "--no-same-owner"},
+                              "Installing guest network/SSH support");
+    if (!x.ok()) throw std::runtime_error("cannot extract guest support: " + trim(x.err));
+    const fs::path required[] = {
+        rootfs / "usr/local/bin/busybox",
+        rootfs / "usr/sbin/dropbear",
+        rootfs / "usr/bin/dropbearkey",
+        rootfs / "usr/local/sbin/ip",
+    };
+    for (const fs::path& p : required) {
+        if (!fs::exists(p))
+            throw std::runtime_error("guest support archive is missing " + p.string());
+    }
+}
+
 Store::Store() {
     string home = getenv_or("HOME");
     if (home.empty()) throw std::runtime_error("HOME is not set");
@@ -135,8 +227,9 @@ Store::Store() {
 }
 
 fs::path Store::base_rootfs() const { return base_dir / "rootfs"; }
-fs::path Store::kernel_path() const { return bin_dir / "linux-bionic"; }
-fs::path Store::stub_path() const { return bin_dir / "stub_exe"; }
+fs::path Store::kernel_path() const { return bin_dir / KERNEL_ASSET; }
+fs::path Store::stub_path() const { return bin_dir / STUB_ASSET; }
+fs::path Store::gvproxy_path() const { return bin_dir / GVPROXY_ASSET; }
 
 bool Store::base_ready() const {
     return trim(read_file(base_dir / "rootfs" / ".uml4t-ready")) == BASE_TAG;
@@ -163,15 +256,26 @@ void Store::setup(bool force) {
         if (!ensure_dir(d)) throw std::runtime_error("cannot create " + d.string());
     }
 
+    fs::path manifest = cache_dir / MANIFEST_ASSET;
+    info("refreshing runtime asset manifest (" + string(ASSETS_TAG) + ")…");
+    refresh_manifest(manifest);
+
     fs::path kernel = kernel_path();
     fs::path stub = stub_path();
-    download(KERNEL_URL, kernel, KERNEL_SHA, "UML kernel 7.2.0-rc4 (arm64)");
-    download(STUB_URL, stub, STUB_SHA, "loader stub");
-    if (chmod(kernel.c_str(), 0755) != 0 || chmod(stub.c_str(), 0755) != 0)
-        throw std::runtime_error("cannot mark kernel/stub executable");
+    fs::path gvproxy = gvproxy_path();
+    download_asset(manifest, KERNEL_ASSET, kernel,
+                   "UML kernel 7.2.0-rc4 (arm64, custom CI build)");
+    download_asset(manifest, STUB_ASSET, stub, "loader stub");
+    download_asset(manifest, GVPROXY_ASSET, gvproxy, "gvproxy userspace network stack");
+    if (chmod(kernel.c_str(), 0755) != 0 || chmod(stub.c_str(), 0755) != 0 ||
+        chmod(gvproxy.c_str(), 0755) != 0)
+        throw std::runtime_error("cannot mark kernel/stub/gvproxy executable");
 
-    fs::path tar_path = cache_dir / "ubuntu-base-26.04.1-arm64.tar.gz";
-    download(UBUNTU_URL, tar_path, UBUNTU_SHA, "Ubuntu 26.04.1 base (arm64)");
+    fs::path tar_path = cache_dir / UBUNTU_ASSET;
+    fs::path support_tar = cache_dir / SUPPORT_ASSET;
+    download_asset(manifest, UBUNTU_ASSET, tar_path, "Ubuntu 26.04.1 base (arm64 mirror)");
+    download_asset(manifest, SUPPORT_ASSET, support_tar,
+                   "guest BusyBox + Dropbear support");
 
     if (base_ready() && !force) {
         ok("guest rootfs already prepared");
@@ -192,6 +296,7 @@ void Store::setup(bool force) {
         throw std::runtime_error("tar failed: " + trim(x.err));
 
     fix_hardlinks(tar_path, tmp);
+    install_guest_support(tmp, support_tar);
 
     // Apply the guest-side patches.
     if (!write_file(tmp / "init", INIT_SCRIPT, 0755))
@@ -230,15 +335,29 @@ void Store::doctor() const {
         fail("missing tools: " + join(missing, ", "));
         info("fix: pkg install -y curl tar gzip cpio e2fsprogs coreutils");
     }
-    if (sha_matches(kernel_path(), KERNEL_SHA)) ok("kernel checksum matches release");
-    else fail("kernel missing or checksum mismatch (run: uml4t setup)");
-    if (sha_matches(stub_path(), STUB_SHA)) ok("stub checksum matches release");
-    else fail("stub missing or checksum mismatch (run: uml4t setup)");
+    fs::path manifest = cache_dir / MANIFEST_ASSET;
+    auto check_asset = [&](const char* name, const fs::path& p, const char* label) {
+        string sha = manifest_sha(manifest, name);
+        if (sha.empty()) {
+            warn(string(label) + ": runtime asset manifest not cached (run: uml4t setup)");
+        } else if (sha_matches(p, sha)) {
+            ok(string(label) + " checksum matches " + ASSETS_TAG);
+        } else {
+            fail(string(label) + " missing or checksum mismatch (run: uml4t setup)");
+        }
+    };
+    check_asset(KERNEL_ASSET, kernel_path(), "kernel");
+    check_asset(STUB_ASSET, stub_path(), "stub");
+    check_asset(GVPROXY_ASSET, gvproxy_path(), "gvproxy");
     if (base_ready()) ok("guest rootfs prepared (" + string(BASE_TAG) + ")");
     else fail("guest rootfs not prepared (run: uml4t setup)");
     if (fs::exists(base_rootfs() / "usr/local/sbin/poweroff"))
         ok("guest patches applied (init, login, shutdown helpers)");
     else fail("guest patches missing");
+    if (fs::exists(base_rootfs() / "usr/sbin/dropbear") &&
+        fs::exists(base_rootfs() / "usr/local/bin/busybox"))
+        ok("guest network + SSH support installed");
+    else fail("guest network/SSH support missing (run: uml4t setup --force)");
     string shadow = read_file(base_rootfs() / "etc/shadow");
     if (shadow.find(string("root:") + ROOT_HASH + ":") != string::npos)
         ok("default guest login configured (root / root)");
@@ -316,9 +435,12 @@ Config Store::load(const string& name) const {
         else if (k == "data_size") c.data_size = v;
         else if (k == "image") c.image = v;
         else if (k == "hostname") c.hostname = v;
+        else if (k == "network") c.network = (v != "0" && v != "false" && v != "off");
+        else if (k == "ssh_port") c.ssh_port = std::atoi(v.c_str());
         else if (k == "created") c.created = v;
     }
     if (c.hostname.empty()) c.hostname = detect_hostname();
+    if (c.ssh_port == 0) c.ssh_port = derive_ssh_port(c.name);
     return c;
 }
 
@@ -332,6 +454,9 @@ void Store::save(const Config& cfg) const {
     data += "data_size=" + cfg.data_size + "\n";
     data += "image=" + cfg.image + "\n";
     data += "hostname=" + (cfg.hostname.empty() ? detect_hostname() : cfg.hostname) + "\n";
+    data += "network=" + string(cfg.network ? "1" : "0") + "\n";
+    data += "ssh_port=" + std::to_string(cfg.ssh_port > 0 ? cfg.ssh_port :
+                                         derive_ssh_port(cfg.name)) + "\n";
     data += "created=" + (cfg.created.empty() ? now_iso() : cfg.created) + "\n";
     if (!write_file(instance_dir(cfg.name) / "config", data, 0644))
         throw std::runtime_error("cannot write config for " + cfg.name);
@@ -396,10 +521,14 @@ void Store::create(const Config& cfg) {
         throw std::runtime_error("invalid data disk size: " + cfg.data_size);
     if (cfg.cpus < 1 || cfg.cpus > 64)
         throw std::runtime_error("cpus must be between 1 and 64");
+    if (cfg.ssh_port < 0 || (cfg.ssh_port != 0 &&
+                             (cfg.ssh_port < 1024 || cfg.ssh_port > 65535)))
+        throw std::runtime_error("ssh port must be between 1024 and 65535");
     Config fixed = cfg;
     fixed.hostname = sanitize_hostname(cfg.hostname.empty() ? detect_hostname() : cfg.hostname);
     if (fixed.hostname.empty())
         throw std::runtime_error("invalid hostname: " + cfg.hostname);
+    if (fixed.ssh_port == 0) fixed.ssh_port = derive_ssh_port(fixed.name);
 
     if (!ensure_dir(instance_dir(cfg.name)))
         throw std::runtime_error("cannot create instance directory");
@@ -420,6 +549,7 @@ void Store::cleanup_uml_dir(const string& name) const {
 
 void Store::remove(const string& name) {
     if (!exists(name)) throw std::runtime_error("no such container: " + name);
+    cleanup_orphan_runtime(*this, name);
     std::error_code ec;
     fs::remove_all(instance_dir(name), ec);
     cleanup_uml_dir(name);
@@ -463,6 +593,15 @@ std::vector<std::string> Store::kernel_argv(const Config& cfg) const {
     a.push_back("init=/init");
     a.push_back("stub_exe=" + stub_path().string());
     a.push_back("uml4t.hostname=" + (cfg.hostname.empty() ? detect_hostname() : cfg.hostname));
+    if (cfg.network) {
+        fs::path bess = runtime_dir(cfg.name) / "bess.sock";
+        a.push_back("vec0:transport=bess,dst=" + bess.string() +
+                    ",depth=128,gro=1,mac=" + guest_mac(cfg.name));
+        // gvproxy hardcodes /etc/resolv.conf, which Android does not have.
+        // Hand the guest the host's resolvers instead of relying on its DNS.
+        std::vector<std::string> dns = host_dns_servers();
+        if (!dns.empty()) a.push_back("uml4t.dns=" + join(dns, ","));
+    }
     a.push_back("panic=-1");
     a.push_back("con=null");
     a.push_back("con0=fd:0,fd:1");

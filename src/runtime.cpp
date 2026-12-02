@@ -4,12 +4,14 @@
 #include <cerrno>
 #include <chrono>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <fcntl.h>
 #include <poll.h>
 #include <pty.h>
 #include <signal.h>
 #include <sys/ioctl.h>
+#include <sys/prctl.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/un.h>
@@ -103,6 +105,10 @@ RuntimePaths runtime_paths(const Store& store, const string& name) {
     r.pidfile = r.dir / "supervisor.pid";
     r.guestpid = r.dir / "guest.pid";
     r.modefile = r.dir / "mode";
+    r.bess = r.dir / "bess.sock";
+    r.gvproxy_sock = r.dir / "gvproxy.sock";
+    r.gvproxy_log = r.dir / "gvproxy.log";
+    r.gvproxy_pid = r.dir / "gvproxy.pid";
     return r;
 }
 
@@ -147,6 +153,7 @@ private:
     int listener = -1;
     int logfd = -1;
     pid_t child = -1;
+    pid_t gvproxy = -1;
     bool stopping = false;
     bool child_exited = false;
     int child_status = 0;
@@ -160,6 +167,8 @@ private:
     std::vector<Client> clients;
 
     void prepare();
+    void start_gvproxy();
+    void stop_gvproxy();
     void loop();
     void cleanup();
     void request_stop();
@@ -174,13 +183,132 @@ private:
     void apply_winsize();
 };
 
+void Supervisor::start_gvproxy() {
+    if (!cfg.network) return;
+    fs::path exe = store.gvproxy_path();
+    if (!fs::exists(exe))
+        throw std::runtime_error("gvproxy is missing (run: uml4t setup)");
+
+    std::error_code ec;
+    for (const fs::path& p : {rp.bess, rp.gvproxy_sock, rp.gvproxy_pid,
+                              rp.gvproxy_log})
+        fs::remove(p, ec);
+
+    int log = open(rp.gvproxy_log.c_str(),
+                   O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0600);
+    if (log < 0) throw std::runtime_error("cannot open gvproxy log");
+
+    int port = cfg.ssh_port > 0 ? cfg.ssh_port : derive_ssh_port(cfg.name);
+    if (rp.bess.string().size() >= 108 || rp.gvproxy_sock.string().size() >= 108)
+        throw std::runtime_error("runtime path is too long for gvproxy's Unix sockets: " +
+                                 rp.dir.string());
+    string api = "unix://" + rp.gvproxy_sock.string();
+    string bess = "unixpacket://" + rp.bess.string();
+
+    pid_t pid = fork();
+    if (pid < 0) {
+        close(log);
+        throw std::runtime_error("cannot fork gvproxy");
+    }
+    if (pid == 0) {
+        setsid();
+        // If the supervisor is killed hard, do not leave gvproxy holding the
+        // forwarded SSH port or stale BESS socket behind.
+        prctl(PR_SET_PDEATHSIG, SIGTERM);
+        if (getppid() == 1) _exit(0);
+        int nullfd = open("/dev/null", O_RDONLY);
+        if (nullfd >= 0) {
+            dup2(nullfd, STDIN_FILENO);
+            if (nullfd > 2) close(nullfd);
+        }
+        dup2(log, STDOUT_FILENO);
+        dup2(log, STDERR_FILENO);
+        if (log > 2) close(log);
+        std::vector<string> argv = {
+            exe.string(), "-listen", api, "-listen-bess", bess,
+            "-ssh-port", std::to_string(port),
+        };
+        std::vector<char*> av;
+        for (auto& s : argv) av.push_back(const_cast<char*>(s.c_str()));
+        av.push_back(nullptr);
+        execv(av[0], av.data());
+        _exit(127);
+    }
+    close(log);
+    gvproxy = pid;
+    write_file(rp.gvproxy_pid, std::to_string(pid) + "\n");
+
+    // Wait for gvproxy to publish the BESS socket. Without this the UML
+    // kernel can start before the userspace switch is ready.
+    auto deadline = Clock::now() + std::chrono::seconds(8);
+    while (Clock::now() < deadline) {
+        int st = 0;
+        pid_t p = waitpid(pid, &st, WNOHANG);
+        if (p == pid) {
+            gvproxy = -1;
+            throw std::runtime_error("gvproxy exited during startup (see " +
+                                     rp.gvproxy_log.string() + ")");
+        }
+        if (fs::exists(rp.bess)) return;
+        usleep(100000);
+    }
+    throw std::runtime_error("gvproxy did not create its BESS socket");
+}
+
+static bool pid_is_gvproxy(pid_t pid, const RuntimePaths& rp) {
+    if (pid <= 1) return false;
+    bool found = false;
+    string cmd = read_file("/proc/" + std::to_string(pid) + "/cmdline", &found);
+    return found && cmd.find("gvproxy") != string::npos &&
+           cmd.find(rp.dir.string()) != string::npos;
+}
+
+void Supervisor::stop_gvproxy() {
+    pid_t pid = gvproxy;
+    if (pid <= 0) {
+        // A previous supervisor may have been killed before cleanup. Only
+        // signal the recorded PID if it is still our gvproxy, so a reused
+        // PID can never take down an unrelated process.
+        bool found = false;
+        string text = trim(read_file(rp.gvproxy_pid, &found));
+        if (found && !text.empty()) {
+            pid = static_cast<pid_t>(std::strtol(text.c_str(), nullptr, 10));
+            if (!pid_is_gvproxy(pid, rp)) pid = -1;
+        } else {
+            pid = -1;
+        }
+    }
+    if (pid > 0) {
+        kill(pid, SIGTERM);
+        for (int i = 0; i < 20; ++i) {
+            if (pid == gvproxy) {
+                int st = 0;
+                pid_t p = waitpid(pid, &st, WNOHANG);
+                if (p == pid || (p < 0 && errno == ECHILD)) break;
+            } else if (!pid_is_gvproxy(pid, rp)) {
+                break;
+            }
+            usleep(100000);
+        }
+        if (pid_is_gvproxy(pid, rp)) kill(pid, SIGKILL);
+        if (pid == gvproxy) {
+            int st = 0;
+            waitpid(pid, &st, WNOHANG);
+        }
+    }
+    gvproxy = -1;
+    std::error_code ec;
+    fs::remove(rp.gvproxy_pid, ec);
+}
+
 void Supervisor::prepare() {
     if (runtime_active(store, cfg.name))
         throw std::runtime_error("container is already running");
     if (!ensure_dir(rp.dir)) throw std::runtime_error("cannot create runtime directory");
 
     std::error_code ec;
-    for (const fs::path& p : {rp.sock, rp.pidfile, rp.guestpid, rp.modefile})
+    for (const fs::path& p : {rp.sock, rp.pidfile, rp.guestpid, rp.modefile,
+                              rp.bess, rp.gvproxy_sock, rp.gvproxy_pid})
         fs::remove(p, ec);
     store.cleanup_uml_dir(cfg.name);
 
@@ -196,6 +324,9 @@ void Supervisor::prepare() {
     if (listener < 0) throw std::runtime_error("cannot create control socket");
     struct sockaddr_un a{};
     a.sun_family = AF_UNIX;
+    if (rp.sock.string().size() >= sizeof(a.sun_path))
+        throw std::runtime_error("runtime path is too long for a Unix socket: " +
+                                 rp.sock.string());
     std::snprintf(a.sun_path, sizeof(a.sun_path), "%s", rp.sock.c_str());
     unlink(rp.sock.c_str());
     if (bind(listener, reinterpret_cast<sockaddr*>(&a), sizeof(a)) != 0)
@@ -204,6 +335,7 @@ void Supervisor::prepare() {
     if (listen(listener, 16) != 0) throw std::runtime_error("cannot listen on control socket");
     set_nonblock(listener);
 
+    start_gvproxy();
     install_signals();
 
     int ep[2];
@@ -643,11 +775,15 @@ void Supervisor::cleanup() {
             child_exited = true;
         }
     }
+    stop_gvproxy();
     std::error_code ec;
     fs::remove(rp.sock, ec);
     fs::remove(rp.pidfile, ec);
     fs::remove(rp.guestpid, ec);
     fs::remove(rp.modefile, ec);
+    fs::remove(rp.bess, ec);
+    fs::remove(rp.gvproxy_sock, ec);
+    fs::remove(rp.gvproxy_pid, ec);
     fs::remove(rp.dir, ec);
     reset_signals();
 }
@@ -708,7 +844,7 @@ static bool stream_boot_log(const RuntimePaths& rp, uint64_t offset, int seconds
             std::fflush(stdout);
             offset = data.size();
             printed += data.size();
-            if (data.find("Shut down with:") != string::npos) { ready = true; break; }
+            if (data.find("default login:") != string::npos) { ready = true; break; }
             if (data.find("Kernel panic") != string::npos) { panic = true; break; }
         }
         usleep(120000);
@@ -726,6 +862,20 @@ static bool stream_boot_log(const RuntimePaths& rp, uint64_t offset, int seconds
 // ---------------------------------------------------------------------------
 // public entry points
 // ---------------------------------------------------------------------------
+void cleanup_orphan_runtime(const Store& store, const string& name) {
+    RuntimePaths rp = runtime_paths(store, name);
+    pid_t pid = read_pid(rp.gvproxy_pid);
+    if (pid_is_gvproxy(pid, rp)) {
+        kill(pid, SIGTERM);
+        for (int i = 0; i < 20 && pid_is_gvproxy(pid, rp); ++i) usleep(100000);
+        if (pid_is_gvproxy(pid, rp)) kill(pid, SIGKILL);
+    }
+    std::error_code ec;
+    fs::remove(rp.bess, ec);
+    fs::remove(rp.gvproxy_sock, ec);
+    fs::remove(rp.gvproxy_pid, ec);
+}
+
 int run_foreground(Store& store, const Config& cfg) {
     if (!isatty(STDIN_FILENO) || !isatty(STDOUT_FILENO)) {
         fail("run needs an interactive terminal; use 'uml4t start " + cfg.name + "' instead");
@@ -780,6 +930,7 @@ void stop_instance(Store& store, const Config& cfg, bool quiet) {
     RuntimePaths rp = runtime_paths(store, cfg.name);
     pid_t sup = -1, guest = -1;
     if (!runtime_active(store, cfg.name, &sup, &guest)) {
+        cleanup_orphan_runtime(store, cfg.name);
         if (!quiet) info(cfg.name + " is not running");
         return;
     }
@@ -817,6 +968,7 @@ void stop_instance(Store& store, const Config& cfg, bool quiet) {
     }
     if (sup > 0) kill(sup, SIGKILL);
     if (guest > 0) kill(guest, SIGKILL);
+    cleanup_orphan_runtime(store, cfg.name);
     std::error_code ec;
     fs::remove(rp.sock, ec);
     fs::remove(rp.pidfile, ec);

@@ -17,7 +17,7 @@
 using std::string;
 using std::vector;
 
-static const char* UML4T_VERSION = "1.0.0";
+static const char* UML4T_VERSION = "1.1.0";
 
 // ---------------------------------------------------------------------------
 // helpers
@@ -28,7 +28,7 @@ static void usage() {
     std::printf("   uml4t [options] <command> [args]\n\n");
 
     std::printf(" %s\n", bold("SETUP").c_str());
-    std::printf("   %-34s %s\n", "setup [--force]", "download kernel, stub and Ubuntu base");
+    std::printf("   %-34s %s\n", "setup [--force]", "fetch kernel, gvproxy, Ubuntu base + guest support");
     std::printf("   %-34s %s\n", "doctor", "check host tools, checksums and patches");
     std::printf("   %-34s %s\n\n", "version", "print version");
 
@@ -46,6 +46,7 @@ static void usage() {
     std::printf("   %-34s %s\n", "stop <name> | --all", "graceful guest poweroff");
     std::printf("   %-34s %s\n", "restart <name>", "stop then start");
     std::printf("   %-34s %s\n", "console <name>", "attach to a running guest");
+    std::printf("   %-34s %s\n", "ssh <name> [cmd...]", "SSH into the guest (root / root)");
     std::printf("   %-34s %s\n", "exec <name> <cmd...>", "run a command through the console");
     std::printf("   %-34s %s\n\n", "logs <name> [-f] [-n N]", "show the console/kernel log");
 
@@ -54,7 +55,9 @@ static void usage() {
     std::printf("   %-34s %s\n", "-c, --cpus 1", "guest CPUs (1-64, default 1)");
     std::printf("   %-34s %s\n", "-s, --disk 2G", "root ext4 image size (default 2G)");
     std::printf("   %-34s %s\n", "-d, --data 0", "optional second ext4 mounted at /data");
-    std::printf("   %-34s %s\n\n", "-H, --hostname <name>", "guest hostname (default: device model)");
+    std::printf("   %-34s %s\n", "-H, --hostname <name>", "guest hostname (default: device model)");
+    std::printf("   %-34s %s\n", "-p, --ssh-port <port>", "host loopback port for guest :22 (auto)");
+    std::printf("   %-34s %s\n\n", "--no-network", "boot without vec0/gvproxy networking");
 
     std::printf(" %s\n", bold("GLOBAL OPTIONS").c_str());
     std::printf("   %-34s %s\n", "-h, --help", "this help");
@@ -76,8 +79,9 @@ static void usage() {
 
 static void version() {
     std::printf("uml4t %s\n", UML4T_VERSION);
-    std::printf("  kernel: linux-bionic 7.2.0-rc4 (downstream arm64 UML port)\n");
+    std::printf("  kernel: linux-bionic 7.2.0-rc4 (CI-built downstream arm64 UML port)\n");
     std::printf("  base:   Ubuntu 26.04.1 LTS (arm64)\n");
+    std::printf("  net:    gvproxy BESS userspace stack + Dropbear sshd\n");
 }
 
 static void require_instance(Store& store, const string& name) {
@@ -122,6 +126,8 @@ static Config parse_create(const vector<string>& a) {
         else if (x == "-s" || x == "--disk") c.disk_size = need("--disk");
         else if (x == "-d" || x == "--data") c.data_size = need("--data");
         else if (x == "-H" || x == "--hostname") c.hostname = need("--hostname");
+        else if (x == "-p" || x == "--ssh-port") c.ssh_port = std::atoi(need("--ssh-port").c_str());
+        else if (x == "--no-network") c.network = false;
         else if (x == "-h" || x == "--help") {
             usage();
             std::exit(0);
@@ -134,6 +140,10 @@ static Config parse_create(const vector<string>& a) {
         }
     }
     if (c.name.empty()) throw std::runtime_error("create needs a name");
+    if (c.ssh_port < 0 || (c.ssh_port != 0 &&
+                           (c.ssh_port < 1024 || c.ssh_port > 65535)))
+        throw std::runtime_error("ssh port must be between 1024 and 65535");
+    if (c.ssh_port == 0) c.ssh_port = derive_ssh_port(c.name);
     return c;
 }
 
@@ -153,12 +163,15 @@ static int cmd_setup(Store& store, const vector<string>& a) {
     kv("store", store.root.string());
     kv("kernel", store.kernel_path().string());
     kv("stub", store.stub_path().string());
+    kv("gvproxy", store.gvproxy_path().string());
     kv("base rootfs", store.base_rootfs().string());
     kv("base size", human_size(disk_usage(store.base_rootfs())));
     kv("guest login", "root / root");
+    kv("guest sshd", "Dropbear on guest :22");
     std::printf("\n");
     bullet("create your first container: " + accent("uml4t create default"));
     bullet("boot it: " + accent("uml4t run default"));
+    bullet("ssh in:  " + accent("uml4t ssh default"));
     std::printf("\n");
     return 0;
 }
@@ -183,11 +196,14 @@ static int cmd_create(Store& store, const vector<string>& a) {
     kv("cpus", std::to_string(cfg.cpus));
     kv("root disk", cfg.disk_size);
     kv("data disk", cfg.data_size == "0" ? "none" : cfg.data_size);
+    kv("network", cfg.network ? "gvproxy (BESS / NAT / DHCP)" : "disabled");
+    if (cfg.network) kv("ssh", "127.0.0.1:" + std::to_string(cfg.ssh_port) + " -> guest :22");
     kv("image", cfg.image);
     kv("path", store.instance_dir(cfg.name).string());
     std::printf("\n");
     ok("container created");
     bullet("boot it: " + accent("uml4t run " + cfg.name));
+    if (cfg.network) bullet("ssh in: " + accent("uml4t ssh " + cfg.name));
     std::printf("\n");
     return 0;
 }
@@ -255,6 +271,9 @@ static int cmd_info(Store& store, const vector<string>& a) {
                             human_size(disk_usage(store.data_image(c.name))) + " on disk)");
     else
         kv("data disk", "none");
+    kv("network", c.network ? "gvproxy (BESS / NAT / DHCP)" : "disabled");
+    if (c.network)
+        kv("ssh", "127.0.0.1:" + std::to_string(c.ssh_port) + " -> guest :22 (root/root)");
     kv("created", c.created);
     if (live) {
         if (sup > 0) kv("supervisor pid", std::to_string(sup));
@@ -280,6 +299,10 @@ static int cmd_run(Store& store, const vector<string>& a) {
     kv("cpus", std::to_string(c.cpus));
     kv("rootfs", store.rootfs_image(c.name).string());
     if (c.data_size != "0") kv("data", store.data_image(c.name).string());
+    if (c.network)
+        kv("ssh", "127.0.0.1:" + std::to_string(c.ssh_port) + " -> guest :22");
+    else
+        kv("network", "disabled");
     std::printf("\n");
     int rc = run_foreground(store, c);
     std::printf("\n");
@@ -295,6 +318,8 @@ static int cmd_start(Store& store, const vector<string>& a) {
     if (runtime_active(store, c.name))
         throw std::runtime_error(c.name + " is already running");
     banner("start · " + c.name + " · detached");
+    if (c.network)
+        kv("ssh", "127.0.0.1:" + std::to_string(c.ssh_port) + " -> guest :22");
     return start_detached(store, c);
 }
 
@@ -337,6 +362,33 @@ static int cmd_console(Store& store, const vector<string>& a) {
     if (!runtime_active(store, c.name))
         throw std::runtime_error(c.name + " is not running (use: uml4t start " + c.name + ")");
     return attach_console(store, c);
+}
+
+static int cmd_ssh(Store& store, const vector<string>& a) {
+    if (a.size() < 3) throw std::runtime_error("ssh needs a container name");
+    Config c = store.load(a[2]);
+    if (!c.network)
+        throw std::runtime_error(c.name + " was created with --no-network");
+    if (!runtime_active(store, c.name))
+        throw std::runtime_error(c.name + " is not running (use: uml4t start " + c.name + ")");
+    int port = c.ssh_port > 0 ? c.ssh_port : derive_ssh_port(c.name);
+    string known_hosts = (store.instance_dir(c.name) / "ssh_known_hosts").string();
+    if (which("ssh").empty()) {
+        fail("OpenSSH client is not installed");
+        info("install it with: pkg install -y openssh");
+        info("or connect with: ssh -p " + std::to_string(port) + " root@127.0.0.1");
+        return 1;
+    }
+    banner("ssh · " + c.name + " · root@" + c.hostname);
+    info("forwarded at 127.0.0.1:" + std::to_string(port) + "  (password: root)");
+    vector<string> args = {"ssh", "-p", std::to_string(port),
+                           "-o", "StrictHostKeyChecking=accept-new",
+                           "-o", "UserKnownHostsFile=" + known_hosts,
+                           "root@127.0.0.1"};
+    for (size_t i = 3; i < a.size(); ++i) args.push_back(a[i]);
+    int rc = run_inherit(args);
+    std::printf("\n");
+    return rc;
 }
 
 static int cmd_exec(Store& store, const vector<string>& a) {
@@ -436,10 +488,13 @@ static int cmd_reset(Store& store, const vector<string>& a) {
         Config updated = c;
         updated.data_size = "0";
         store.make_images(updated);
+        c.created = now_iso();
         store.save(c);
     } else {
         store.reset_data(c.name);
     }
+    std::error_code ec;
+    fs::remove(store.instance_dir(c.name) / "ssh_known_hosts", ec);
     ok(c.name + " reset to a clean " + c.image);
     std::printf("\n");
     return 0;
@@ -519,6 +574,7 @@ int main(int argc, char** argv) {
         if (cmd == "stop") return cmd_stop(store, a);
         if (cmd == "restart") return cmd_restart(store, a);
         if (cmd == "console" || cmd == "attach" || cmd == "shell") return cmd_console(store, a);
+        if (cmd == "ssh") return cmd_ssh(store, a);
         if (cmd == "exec") return cmd_exec(store, a);
         if (cmd == "logs" || cmd == "log") return cmd_logs(store, a);
         if (cmd == "rename" || cmd == "mv") return cmd_rename(store, a);

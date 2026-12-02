@@ -34,6 +34,17 @@ std::string getenv_or(const char* name, const std::string& fallback = "");
 std::string detect_hostname();
 std::string sanitize_hostname(std::string s);
 
+// MAC address used by gvproxy's default DHCP static lease (192.168.127.2).
+std::string guest_mac(const std::string& name);
+
+// Deterministic host loopback port that gvproxy forwards to guest:22.
+int derive_ssh_port(const std::string& name);
+
+// Upstream DNS servers to hand to the guest. gvproxy cannot read Android's
+// missing /etc/resolv.conf, so the guest is pointed at the host's configured
+// resolvers (Termux $PREFIX/etc/resolv.conf) plus public fallbacks.
+std::vector<std::string> host_dns_servers();
+
 // ---- files / processes -----------------------------------------------------
 std::string read_file(const fs::path& p, bool* ok = nullptr);
 bool write_file(const fs::path& p, const std::string& data, mode_t mode = 0644);

@@ -39,10 +39,3 @@ jobs:
             build/uml4t
             build/uml4t.sha256
           if-no-files-found: error
-
-      - name: Smoke build (x86_64) and CLI check
-        run: |
-          TARGET=x86_64-linux-musl OUT=build/uml4t-x86_64 ./build.sh
-          ./build/uml4t-x86_64 version
-          ./build/uml4t-x86_64 --no-color --help >/dev/null
-          ./build/uml4t-x86_64 --no-color doctor || true

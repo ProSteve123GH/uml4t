@@ -1,6 +1,7 @@
 #include "util.hpp"
 
 #include <algorithm>
+#include <arpa/inet.h>
 #include <cctype>
 #include <cerrno>
 #include <chrono>
@@ -320,6 +321,72 @@ std::string detect_hostname() {
         if (!h.empty() && h != "localhost") return h;
     }
     return "uml";
+}
+
+std::string guest_mac(const std::string& name) {
+    (void)name;
+    // gvproxy's default configuration reserves 192.168.127.2 for this MAC
+    // (DHCPStaticLeases) and forwards the SSH port to that DeviceIP. Matching
+    // it keeps DHCP, the static fallback and the SSH forward on the same
+    // address. Every container has its own gvproxy/BESS network, so sharing
+    // the MAC between isolated guests is harmless.
+    return "5a:94:ef:e4:0c:ee";
+}
+
+int derive_ssh_port(const std::string& name) {
+    // Keep forwarded ports out of the privileged range and away from the
+    // common 2222 default. FNV-1a makes the value stable across runs.
+    uint64_t h = 14695981039346656037ULL;
+    for (unsigned char c : name) {
+        h ^= c;
+        h *= 1099511628211ULL;
+    }
+    return 22000 + static_cast<int>(h % 8000);
+}
+
+std::vector<std::string> host_dns_servers() {
+    std::vector<std::string> out;
+    auto add = [&](std::string s) {
+        s = trim(s);
+        if (s.empty()) return;
+        // IPv6 is not plumbed through vec0 yet; only forward IPv4 literals.
+        struct in_addr a {};
+        if (inet_pton(AF_INET, s.c_str(), &a) != 1) return;
+        if (s == "0.0.0.0" || starts_with(s, "127.")) return;
+        if (std::find(out.begin(), out.end(), s) == out.end()) out.push_back(s);
+    };
+
+    std::vector<std::string> files;
+    std::string prefix = getenv_or("PREFIX");
+    if (!prefix.empty()) files.push_back(prefix + "/etc/resolv.conf");
+    files.push_back("/etc/resolv.conf");
+    for (const std::string& path : files) {
+        bool found = false;
+        std::string data = read_file(path, &found);
+        if (!found) continue;
+        for (const std::string& raw : split(data, '\n')) {
+            std::string line = trim(raw);
+            if (!starts_with(line, "nameserver")) continue;
+            line = trim(line.substr(std::string("nameserver").size()));
+            add(line);
+        }
+        if (!out.empty()) break;
+    }
+
+    // Android normally exposes DNS through netd, not resolv.conf. These
+    // properties are empty on many releases, but cost nothing to consult.
+    if (out.empty()) {
+        for (const char* prop : {"net.dns1", "net.dns2"}) {
+            CmdResult r = run_capture({"getprop", prop});
+            if (r.ok()) add(trim(r.out));
+        }
+    }
+
+    // Public fallbacks keep DNS usable even when Android hides its resolver.
+    add("8.8.8.8");
+    add("8.8.4.4");
+    if (out.size() > 3) out.resize(3);
+    return out;
 }
 
 // ---- styling ---------------------------------------------------------------

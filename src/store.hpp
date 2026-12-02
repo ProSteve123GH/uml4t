@@ -13,6 +13,8 @@ struct Config {
     std::string data_size = "0";
     std::string image = "ubuntu-26.04.1";
     std::string hostname;
+    bool network = true;  // vec0 over BESS -> gvproxy userspace NAT/DNS
+    int ssh_port = 0;     // host 127.0.0.1 port -> guest :22; 0 = derive
     std::string created;
 };
 
@@ -50,6 +52,7 @@ public:
     fs::path runtime_dir(const std::string& name) const;
     fs::path kernel_path() const;
     fs::path stub_path() const;
+    fs::path gvproxy_path() const;
     fs::path base_rootfs() const;
 
     std::vector<std::string> kernel_argv(const Config& cfg) const;

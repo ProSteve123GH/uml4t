@@ -6,7 +6,7 @@ truth**; `tools/embed-patches.sh` turns them into C++ string literals in
 
 | File | Guest destination | Purpose |
 |---|---|---|
-| `init` | `/init` | PID 1: mounts pseudo-filesystems, sets hostname, prints banner, respawns `agetty`. |
+| `init` | `/init` | PID 1: mounts pseudo-filesystems, sets hostname, brings up vec0/DHCP, starts Dropbear, prints banner, respawns `agetty`. |
 | `poweroff` | `/usr/local/sbin/poweroff` | `sync; syscall(142)` — the UML reboot syscall that powers the VM down cleanly. |
 | `reboot` | `/usr/local/sbin/reboot` | `sync; syscall(142, 0x01234567)` — UML guest reboot. |
 | `bashrc` | `/root/.bashrc` | Colored `user@host:dir#` prompt and aliases. |
@@ -25,10 +25,25 @@ Without our init there is no console login and no clean shutdown path.
    `SM-X230` — writes it to `/proc/sys/kernel/hostname` and adds a matching `127.0.1.1`
    line to `/etc/hosts`. Override with `uml4t create --hostname <name>`.
 3. Optionally mounts the second sparse ext4 image (`ubd1`) at `/data`.
-4. Prints a small colored banner with the hostname, architecture, CPU count and memory.
-5. Runs `while :; do /sbin/agetty --noclear tty0 xterm-256color; sleep 1; done`.
+4. Brings up `vec0` (created by the manager's `vec0:transport=bess,...` kernel argument):
+   runs BusyBox `udhcpc` with a tiny lease script, falls back to
+   `192.168.127.2/24` via `192.168.127.1`, and writes `/etc/resolv.conf` from
+   `uml4t.dns=` (the host's resolvers). Android has no `/etc/resolv.conf`, so gvproxy's
+   built-in DNS cannot discover upstream servers.
+5. Generates Dropbear host keys on first boot and starts `dropbear -p 22` as root. The
+   manager starts `gvproxy` before the guest and forwards a host loopback port to guest
+   `:22` (`uml4t ssh <name>`).
+6. Prints a small colored banner with the hostname, network, architecture, CPU count and
+   memory.
+7. Runs `while :; do /sbin/agetty --noclear tty0 xterm-256color; sleep 1; done`.
    This mirrors an `/etc/inittab` `respawn` entry: **`exit` logs out and immediately shows a
    fresh `login:` prompt**; it does not terminate the guest. Only `poweroff -f` shuts down.
+
+The minimal Ubuntu base has no `ip`, DHCP client or sshd. `uml4t setup` extracts
+`guest-support.tar.gz` from the runtime-assets release into the base: static BusyBox
+(`ip`, `udhcpc`, `nc`, `wget`) plus Dropbear and its small library dependencies. The
+`ip` and `udhcpc` wrappers delegate to `/usr/sbin` once iproute2/a real DHCP client is
+installed, so they never shadow the distro tools Docker expects.
 
 ## Login credentials
 
@@ -39,7 +54,8 @@ Change it with `passwd` inside the guest if desired.
 
 No PAM or `/etc/securetty` surgery is needed: Debian/Ubuntu's `/etc/pam.d/login` uses
 `common-account`, `common-auth`, `common-password`, `common-session`; with the hash present
-and no `securetty`, `login` accepts root on the UML console.
+and no `securetty`, `login` accepts root on the UML console. Dropbear reads the same
+`/etc/shadow` hash, so `uml4t ssh <name>` also accepts `root` / `root`.
 
 ## Shutdown helpers
 
