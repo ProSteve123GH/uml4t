@@ -1028,7 +1028,8 @@ int attach_console(Store& store, const Config& cfg) {
             if (r <= 0) break;
             write_all(STDOUT_FILENO, buf, static_cast<size_t>(r));
         }
-        if (read_stdin && n > 1 && (pfds[1].revents & POLLIN)) {
+        if (read_stdin && n > 1 &&
+            (pfds[1].revents & (POLLIN | POLLHUP | POLLERR))) {
             char buf[1024];
             ssize_t r = read(STDIN_FILENO, buf, sizeof(buf));
             if (r > 0) {
