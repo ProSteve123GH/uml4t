@@ -17,7 +17,7 @@ zig c++ \
     -D_GNU_SOURCE \
     -std=c++20 -O2 -static -s \
     -Wall -Wextra \
-    src/util.cpp src/store.cpp src/runtime.cpp src/main.cpp \
+    src/util.cpp src/config.cpp src/store.cpp src/runtime.cpp src/main.cpp \
     -o "$OUT"
 
 file "$OUT"

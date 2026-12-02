@@ -385,16 +385,7 @@ void Store::validate_name(const string& name) {
 }
 
 bool Store::valid_size(const string& s) {
-    if (s.empty()) return false;
-    size_t digits = s.size();
-    char last = s.back();
-    if (last == 'K' || last == 'k' || last == 'M' || last == 'm' || last == 'G' ||
-        last == 'g' || last == 'T' || last == 't')
-        digits = s.size() - 1;
-    if (digits == 0) return false;
-    for (size_t i = 0; i < digits; ++i)
-        if (s[i] < '0' || s[i] > '9') return false;
-    return true;
+    return cfg::valid_size(s);
 }
 
 bool Store::exists(const string& name) const {
@@ -415,51 +406,26 @@ fs::path Store::runtime_dir(const string& name) const {
 }
 
 Config Store::load(const string& name) const {
-    Config c;
-    c.name = name;
     fs::path p = instance_dir(name) / "config";
-    bool found = false;
-    string data = read_file(p, &found);
-    if (!found) throw std::runtime_error("no such container: " + name);
-    for (const string& raw : split(data, '\n')) {
-        string line = trim(raw);
-        if (line.empty() || line[0] == '#') continue;
-        auto eq = line.find('=');
-        if (eq == string::npos) continue;
-        string k = trim(line.substr(0, eq));
-        string v = trim(line.substr(eq + 1));
-        if (k == "name") c.name = v;
-        else if (k == "mem") c.mem = v;
-        else if (k == "cpus") c.cpus = std::max(1, std::atoi(v.c_str()));
-        else if (k == "disk_size") c.disk_size = v;
-        else if (k == "data_size") c.data_size = v;
-        else if (k == "image") c.image = v;
-        else if (k == "hostname") c.hostname = v;
-        else if (k == "network") c.network = (v != "0" && v != "false" && v != "off");
-        else if (k == "ssh_port") c.ssh_port = std::atoi(v.c_str());
-        else if (k == "created") c.created = v;
-    }
+    Config c = cfg::load(p);
+    c.name = name;
     if (c.hostname.empty()) c.hostname = detect_hostname();
     if (c.ssh_port == 0) c.ssh_port = derive_ssh_port(c.name);
+    if (c.dns.empty()) c.dns = host_dns_servers();
     return c;
 }
 
-void Store::save(const Config& cfg) const {
-    ensure_dir(instance_dir(cfg.name));
-    string data;
-    data += "name=" + cfg.name + "\n";
-    data += "mem=" + cfg.mem + "\n";
-    data += "cpus=" + std::to_string(cfg.cpus) + "\n";
-    data += "disk_size=" + cfg.disk_size + "\n";
-    data += "data_size=" + cfg.data_size + "\n";
-    data += "image=" + cfg.image + "\n";
-    data += "hostname=" + (cfg.hostname.empty() ? detect_hostname() : cfg.hostname) + "\n";
-    data += "network=" + string(cfg.network ? "1" : "0") + "\n";
-    data += "ssh_port=" + std::to_string(cfg.ssh_port > 0 ? cfg.ssh_port :
-                                         derive_ssh_port(cfg.name)) + "\n";
-    data += "created=" + (cfg.created.empty() ? now_iso() : cfg.created) + "\n";
-    if (!write_file(instance_dir(cfg.name) / "config", data, 0644))
-        throw std::runtime_error("cannot write config for " + cfg.name);
+void Store::save(const Config& c) const {
+    ensure_dir(instance_dir(c.name));
+    Config fixed = c;
+    fixed.name = c.name;
+    if (fixed.hostname.empty()) fixed.hostname = detect_hostname();
+    if (fixed.ssh_port == 0) fixed.ssh_port = derive_ssh_port(fixed.name);
+    if (fixed.created.empty()) fixed.created = now_iso();
+    if (fixed.dns.empty()) fixed.dns = host_dns_servers();
+    string err;
+    if (!cfg::save(instance_dir(fixed.name) / "config", fixed, &err))
+        throw std::runtime_error("cannot write config for " + fixed.name + ": " + err);
 }
 
 std::vector<Config> Store::list() const {
