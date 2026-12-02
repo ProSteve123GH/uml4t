@@ -16,7 +16,7 @@
 using std::string;
 using std::vector;
 
-static const char* BASE_TAG = "ubuntu-26.04.1-net2";
+static const char* BASE_TAG = "ubuntu-26.04.1-net3";
 
 // Kernel, loader, rootfs mirror, userspace network stack and guest support
 // files live in their own GitHub release. That keeps the normal "latest"

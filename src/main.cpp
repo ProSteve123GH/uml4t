@@ -17,7 +17,7 @@
 using std::string;
 using std::vector;
 
-static const char* UML4T_VERSION = "1.1.0";
+static const char* UML4T_VERSION = "1.1.1";
 
 // ---------------------------------------------------------------------------
 // helpers

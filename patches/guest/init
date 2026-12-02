@@ -130,6 +130,43 @@ if [ -x /usr/sbin/dropbear ] && [ -x /usr/bin/dropbearkey ]; then
   fi
 fi
 
+# --- Docker ----------------------------------------------------------------
+# There is no systemd here. Install a wrapper that starts dockerd on the first
+# `docker` command (Docker is often installed after the guest has booted), and
+# also start the daemon at boot when it was installed before boot.
+if [ ! -e /usr/local/bin/docker ]; then
+  cat > /usr/local/bin/docker <<'EOF'
+#!/bin/sh
+if [ ! -x /usr/bin/docker ]; then
+  echo "Docker is not installed. Run: apt-get update && apt-get install -y docker.io" >&2
+  exit 127
+fi
+if [ ! -S /var/run/docker.sock ]; then
+  if ! command -v dockerd >/dev/null 2>&1; then
+    echo "dockerd is missing; reinstall docker.io" >&2
+    exit 127
+  fi
+  mkdir -p /var/log /run
+  nohup dockerd >/var/log/dockerd.log 2>&1 &
+  i=0
+  while [ ! -S /var/run/docker.sock ] && [ "$i" -lt 150 ]; do
+    sleep 0.2
+    i=$((i + 1))
+  done
+  if [ ! -S /var/run/docker.sock ]; then
+    echo "dockerd did not start; see /var/log/dockerd.log" >&2
+    exit 1
+  fi
+fi
+exec /usr/bin/docker "$@"
+EOF
+  chmod 0755 /usr/local/bin/docker
+fi
+if command -v dockerd >/dev/null 2>&1; then
+  mkdir -p /var/log /run
+  nohup dockerd >/var/log/dockerd.log 2>&1 &
+fi
+
 memtotal() {
   while read -r k v rest; do
     if [ "$k" = "MemTotal:" ]; then echo "$((v / 1024)) MiB"; return; fi
