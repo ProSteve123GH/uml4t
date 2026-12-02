@@ -253,7 +253,7 @@ void Store::setup(bool force) {
         throw std::runtime_error(
             "install dependencies: pkg install -y curl tar gzip cpio e2fsprogs coreutils");
     }
-    for (const fs::path& d : {root, bin_dir, cache_dir, base_dir, instances_dir}) {
+    for (const fs::path& d : {root, bin_dir, cache_dir, base_dir, instances_dir, profiles_dir}) {
         if (!ensure_dir(d)) throw std::runtime_error("cannot create " + d.string());
     }
 

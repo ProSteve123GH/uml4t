@@ -149,6 +149,21 @@ std::string help_for(const std::string& c) {
     if (c == "config-migrate") return
         "Usage: uml4t config migrate <name>\n"
         "Rewrite a legacy 1.x config as versioned INI v2.\n";
+    if (c == "profile-list") return
+        "Usage: uml4t profile list\n"
+        "List built-in and saved profiles.\n";
+    if (c == "profile-show") return
+        "Usage: uml4t profile show <profile>\n"
+        "Print the effective configuration of a profile.\n";
+    if (c == "profile-save") return
+        "Usage: uml4t profile save <instance> <profile>\n"
+        "Save an instance's settings as a reusable profile.\n";
+    if (c == "profile-apply") return
+        "Usage: uml4t profile apply <instance> <profile>\n"
+        "Apply a profile while preserving instance name, hostname and port.\n";
+    if (c == "profile-delete") return
+        "Usage: uml4t profile delete <profile>\n"
+        "Delete a saved profile.\n";
     if (c == "config" || c == "profile" || c == "network" || c == "storage" || c == "backend")
         return "Usage: uml4t " + c + " <subcommand>\n"
                "This command group is planned for the 2.0 CLI rework.\n";
@@ -185,7 +200,12 @@ const std::vector<Command>& commands() {
         {"config-validate","config", "validate",          "validate configuration"},
         {"config-migrate", "config", "migrate",           "migrate legacy config"},
         {"config",   "config",   "",            "configuration management"},
-        {"profile",  "profile",  "",            "profiles and presets (planned)"},
+        {"profile-list",  "profile", "list",  "list profiles"},
+        {"profile-show",  "profile", "show",  "show a profile"},
+        {"profile-save",  "profile", "save",  "save an instance as a profile"},
+        {"profile-apply", "profile", "apply", "apply a profile to an instance"},
+        {"profile-delete","profile", "delete","delete a saved profile"},
+        {"profile",  "profile",  "",            "profiles and presets"},
         {"network-inspect",    "network", "inspect", "inspect guest networking"},
         {"network-dns",        "network", "dns",     "set guest DNS servers"},
         {"network-forward-add", "network", "add",    "add a host-to-guest forward"},

@@ -624,6 +624,90 @@ static Config parse_create(const vector<string>& a) {
     return c;
 }
 
+static bool profile_is_builtin(const string& name) {
+    return name == "default" || name == "dev" || name == "build" ||
+           name == "fast-io" || name == "minimal" || name == "docker";
+}
+
+static Config profile_config(const Store& store, const string& name) {
+    Config c;
+    c.name = "profile-" + name;
+    if (profile_is_builtin(name)) {
+        apply_builtin_profile(c, name);
+        c.hostname = detect_hostname();
+        c.ssh_port = 0;
+        c.dns = host_dns_servers();
+        return c;
+    }
+    fs::path p = store.profiles_dir / (name + ".ini");
+    if (!fs::exists(p)) throw std::runtime_error("no such profile: " + name);
+    return cfg::load(p);
+}
+
+static int cmd_profile(Store& store, const vector<string>& a) {
+    const string sub = a[1].substr(std::string("profile-").size());
+
+    if (sub == "list") {
+        banner("profiles");
+        rule("built-in");
+        for (const char* n : {"default", "dev", "build", "fast-io", "minimal", "docker"})
+            std::printf("  • %s\n", n);
+        if (fs::exists(store.profiles_dir)) {
+            rule("saved");
+            for (const auto& e : fs::directory_iterator(store.profiles_dir)) {
+                if (e.path().extension() == ".ini")
+                    std::printf("  • %s\n", e.path().stem().c_str());
+            }
+        }
+        return 0;
+    }
+    if (sub == "show") {
+        if (a.size() < 3) throw std::runtime_error("profile show needs a profile name");
+        Config c = profile_config(store, a[2]);
+        std::fputs(cfg::serialize(c).c_str(), stdout);
+        return 0;
+    }
+    if (sub == "save") {
+        if (a.size() < 4) throw std::runtime_error("profile save needs an instance and a profile name");
+        Config c = store.load(a[2]);
+        c.name = "profile-" + a[3];
+        fs::path p = store.profiles_dir / (a[3] + ".ini");
+        string err;
+        if (!cfg::save(p, c, &err)) { fail(err); return 1; }
+        ok("saved profile " + a[3]);
+        return 0;
+    }
+    if (sub == "apply") {
+        if (a.size() < 4) throw std::runtime_error("profile apply needs an instance and a profile name");
+        Config c = store.load(a[2]);
+        Config p = profile_config(store, a[3]);
+        string old_name = c.name, old_host = c.hostname, old_created = c.created, old_port = std::to_string(c.ssh_port);
+        c = p;
+        c.name = old_name;
+        c.hostname = old_host.empty() ? p.hostname : old_host;
+        c.created = old_created;
+        c.ssh_port = std::atoi(old_port.c_str());
+        string err;
+        auto errors = cfg::validate(c);
+        if (!errors.empty()) { fail(errors.front()); return 1; }
+        if (!cfg::save(store.instance_dir(c.name) / "config", c, &err)) { fail(err); return 1; }
+        ok("applied profile " + a[3] + " to " + c.name);
+        info("restart required: uml4t instance restart " + c.name);
+        return 0;
+    }
+    if (sub == "delete") {
+        if (a.size() < 3) throw std::runtime_error("profile delete needs a profile name");
+        fs::path p = store.profiles_dir / (a[2] + ".ini");
+        if (!fs::exists(p)) { fail("no such profile: " + a[2]); return 1; }
+        std::error_code ec;
+        fs::remove(p, ec);
+        ok("deleted profile " + a[2]);
+        return 0;
+    }
+    fail("unknown profile subcommand: " + sub);
+    return 2;
+}
+
 // ---------------------------------------------------------------------------
 // commands
 // ---------------------------------------------------------------------------
@@ -1066,6 +1150,7 @@ int main(int argc, char** argv) {
         if (canonical == "rm") return cmd_rm(store, a);
         if (starts_with(canonical, "config-")) return cmd_config(store, a);
         if (starts_with(canonical, "network-")) return cmd_network(store, a);
+        if (starts_with(canonical, "profile-")) return cmd_profile(store, a);
         if (canonical == "config" || canonical == "profile" || canonical == "network" ||
             canonical == "storage" || canonical == "backend") {
             cli::print_error(canonical + " group is not implemented in this build", 2);
