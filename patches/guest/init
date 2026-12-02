@@ -37,6 +37,10 @@ grep -q "[[:space:]]$HOST\$" /etc/hosts 2>/dev/null || \
 # /etc/resolv.conf and gvproxy's built-in DNS cannot discover them.
 DNS=$(sed -n 's/.*uml4t\.dns=\([^ ]*\).*/\1/p' /proc/cmdline)
 write_resolv() {
+  # The Ubuntu base ships this as a symlink into /run/systemd/resolve, which
+  # does not survive our fresh tmpfs on /run. Writing through it makes `:` fail,
+  # kills PID 1 and panics the guest.
+  rm -f /etc/resolv.conf 2>/dev/null
   : > /etc/resolv.conf
   if [ -n "$DNS" ]; then
     for ns in $(echo "$DNS" | tr ',' ' '); do

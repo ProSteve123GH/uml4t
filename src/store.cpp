@@ -224,6 +224,7 @@ Store::Store() {
     cache_dir = root / "cache";
     base_dir = root / "base";
     instances_dir = root / "instances";
+    profiles_dir = root / "profiles";
 }
 
 fs::path Store::base_rootfs() const { return base_dir / "rootfs"; }

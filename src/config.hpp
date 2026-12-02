@@ -60,6 +60,9 @@ bool save(const fs::path& path, const Config& c, std::string* err = nullptr);
 // Human-readable INI text for `config show` / --dry-run.
 std::string serialize(const Config& c);
 
+// Stable JSON representation for automation.
+std::string to_json(const Config& c);
+
 // Returns a list of validation errors; empty means valid.
 std::vector<std::string> validate(const Config& c);
 

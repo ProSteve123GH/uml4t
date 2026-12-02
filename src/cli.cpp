@@ -1,0 +1,364 @@
+#include "cli.hpp"
+
+#include <algorithm>
+#include <cstdio>
+#include <cstring>
+
+namespace cli {
+
+bool json = false;
+bool quiet = false;
+bool verbose = false;
+bool dry_run = false;
+
+namespace {
+
+std::vector<std::string> words(const std::string& s) {
+    std::vector<std::string> out;
+    size_t i = 0;
+    while (i < s.size()) {
+        while (i < s.size() && s[i] == ' ') ++i;
+        size_t start = i;
+        while (i < s.size() && s[i] != ' ') ++i;
+        if (i > start) out.push_back(s.substr(start, i - start));
+    }
+    return out;
+}
+
+size_t edit_distance(const std::string& a, const std::string& b) {
+    std::vector<size_t> prev(b.size() + 1), cur(b.size() + 1);
+    for (size_t j = 0; j <= b.size(); ++j) prev[j] = j;
+    for (size_t i = 1; i <= a.size(); ++i) {
+        cur[0] = i;
+        for (size_t j = 1; j <= b.size(); ++j) {
+            size_t cost = a[i - 1] == b[j - 1] ? 0 : 1;
+            cur[j] = std::min(std::min(cur[j - 1] + 1, prev[j] + 1), prev[j - 1] + cost);
+        }
+        prev.swap(cur);
+    }
+    return prev[b.size()];
+}
+
+bool is_group(const std::string& s) {
+    static const char* groups[] = {
+        "system", "instance", "config", "profile", "network", "storage", "backend"};
+    for (const char* g : groups) if (s == g) return true;
+    return false;
+}
+
+std::string help_for(const std::string& c) {
+    if (c == "setup") return
+        "Usage: uml4t setup [--force]\n"
+        "Download and verify runtime assets, then prepare the Ubuntu base rootfs.\n"
+        "  --force   rebuild the base even when it is already prepared\n";
+    if (c == "doctor") return
+        "Usage: uml4t doctor\n"
+        "Check store paths, asset checksums, guest patches and host prerequisites.\n";
+    if (c == "version") return
+        "Usage: uml4t version\n"
+        "Print the manager version and runtime summary.\n";
+    if (c == "create") return
+        "Usage: uml4t create <name> [options]\n"
+        "Create a persistent container from the prepared base rootfs.\n"
+        "  -m, --mem <size>       guest RAM (default 512M)\n"
+        "  -c, --cpus <n>         guest CPUs, 1-64 (default 1)\n"
+        "  -s, --disk <size>      root ext4 image size (default 2G)\n"
+        "  -d, --data <size>      optional second ext4 image at /data\n"
+        "  -H, --hostname <name>  guest hostname (default: device model)\n"
+        "  -p, --ssh-port <port>  host loopback port for guest SSH\n"
+        "      --no-network      boot without gvproxy networking\n";
+    if (c == "list") return
+        "Usage: uml4t instance list\n"
+        "List containers with state, resources, disk usage and creation time.\n";
+    if (c == "info") return
+        "Usage: uml4t instance info <name>\n"
+        "Show configuration, paths, runtime state and disk usage for one container.\n";
+    if (c == "run") return
+        "Usage: uml4t instance run <name>\n"
+        "Boot in the foreground and stream the console until the login prompt.\n";
+    if (c == "start") return
+        "Usage: uml4t instance start <name>\n"
+        "Boot detached. Attach with `console`, `ssh` or watch `logs -f`.\n";
+    if (c == "stop") return
+        "Usage: uml4t instance stop <name> | --all\n"
+        "Request a clean guest poweroff. Add --force to kill a stuck guest.\n";
+    if (c == "restart") return
+        "Usage: uml4t instance restart <name>\n"
+        "Stop, then start a container.\n";
+    if (c == "console") return
+        "Usage: uml4t instance console <name>\n"
+        "Attach to the guest console. Ctrl-] detaches without stopping the guest.\n";
+    if (c == "ssh") return
+        "Usage: uml4t instance ssh <name> [cmd...]\n"
+        "Open an SSH session through the manager-created host loopback port.\n";
+    if (c == "exec") return
+        "Usage: uml4t instance exec <name> <command...>\n"
+        "Run a command through the guest console. The guest must be logged in.\n";
+    if (c == "logs") return
+        "Usage: uml4t instance logs <name> [-f] [-n N]\n"
+        "Show the console log; -f follows it and -n limits tail lines.\n";
+    if (c == "rename") return
+        "Usage: uml4t instance rename <old> <new>\n"
+        "Rename a container and update its config and runtime paths.\n";
+    if (c == "reset") return
+        "Usage: uml4t instance reset <name> [--keep-data] [--force]\n"
+        "Rebuild rootfs (and by default data) from the base rootfs.\n";
+    if (c == "rm") return
+        "Usage: uml4t instance rm <name> [--force]\n"
+        "Stop and delete a container, its disks and runtime state.\n";
+    if (c == "network-inspect") return
+        "Usage: uml4t network inspect <name>\n"
+        "Show guest IP, gateway, DNS, SSH port and port forwards.\n";
+    if (c == "network-dns") return
+        "Usage: uml4t network dns <name> <server>...\n"
+        "Set the DNS servers written to guest /etc/resolv.conf.\n";
+    if (c == "network-forward-add") return
+        "Usage: uml4t network forward add <name> HOST_PORT:GUEST_PORT\n"
+        "       uml4t network forward add <name> --host-port 8080 --guest-port 80\n"
+        "Expose a guest TCP service on an unprivileged host loopback port.\n";
+    if (c == "network-forward-list") return
+        "Usage: uml4t network forward list <name>\n"
+        "List configured host-to-guest forwards.\n";
+    if (c == "network-forward-rm") return
+        "Usage: uml4t network forward rm <name> HOST_PORT\n"
+        "Remove a port forward by host port.\n";
+    if (c == "config-show") return
+        "Usage: uml4t config show <name>\n"
+        "Print the instance configuration as versioned INI, or JSON with --json.\n";
+    if (c == "config-edit") return
+        "Usage: uml4t config edit <name> [--interactive]\n"
+        "Edit with $VISUAL/$EDITOR, or use the interactive menu.\n";
+    if (c == "config-get") return
+        "Usage: uml4t config get <name> <key>\n"
+        "Read one setting, e.g. resources.memory.\n";
+    if (c == "config-set") return
+        "Usage: uml4t config set <name> <key> <value>\n"
+        "Change one setting and validate it. Restart-required keys are reported.\n";
+    if (c == "config-reset") return
+        "Usage: uml4t config reset <name>\n"
+        "Reset to defaults while keeping name, hostname and created time.\n";
+    if (c == "config-validate") return
+        "Usage: uml4t config validate <name>\n"
+        "Validate the instance configuration without changing it.\n";
+    if (c == "config-migrate") return
+        "Usage: uml4t config migrate <name>\n"
+        "Rewrite a legacy 1.x config as versioned INI v2.\n";
+    if (c == "config" || c == "profile" || c == "network" || c == "storage" || c == "backend")
+        return "Usage: uml4t " + c + " <subcommand>\n"
+               "This command group is planned for the 2.0 CLI rework.\n";
+    return "Usage: uml4t " + c + "\n";
+}
+
+}  // namespace
+
+const std::vector<Command>& commands() {
+    static const std::vector<Command> table = {
+        {"setup",    "system",   "",            "fetch and verify runtime assets"},
+        {"doctor",   "system",   "",            "check store and runtime health"},
+        {"version",  "system",   "-v -V",       "print version"},
+        {"create",   "instance", "new",         "create a container"},
+        {"list",     "instance", "ls ps",       "list containers"},
+        {"info",     "instance", "inspect",     "inspect a container"},
+        {"run",      "instance", "",            "boot in the foreground"},
+        {"start",    "instance", "",            "boot detached"},
+        {"stop",     "instance", "",            "stop a container"},
+        {"restart",  "instance", "",            "restart a container"},
+        {"console",  "instance", "attach shell", "attach to the console"},
+        {"ssh",      "instance", "",            "SSH into a container"},
+        {"exec",     "instance", "",            "run a command in a container"},
+        {"logs",     "instance", "log",         "show the console log"},
+        {"rename",   "instance", "mv",          "rename a container"},
+        {"reset",    "instance", "",            "rebuild a rootfs"},
+        {"rm",       "instance", "remove delete", "delete a container"},
+        {"config-show",    "config", "show",              "show configuration"},
+        {"config-edit",    "config", "edit",              "edit configuration"},
+        {"config-get",     "config", "get",               "read one setting"},
+        {"config-set",     "config", "set",               "change one setting"},
+        {"config-reset",   "config", "reset",             "reset configuration"},
+        {"config-validate","config", "validate",          "validate configuration"},
+        {"config-migrate", "config", "migrate",           "migrate legacy config"},
+        {"config",   "config",   "",            "configuration management"},
+        {"profile",  "profile",  "",            "profiles and presets (planned)"},
+        {"network-inspect",    "network", "inspect", "inspect guest networking"},
+        {"network-dns",        "network", "dns",     "set guest DNS servers"},
+        {"network-forward-add", "network", "add",    "add a host-to-guest forward"},
+        {"network-forward-list","network", "list",   "list port forwards"},
+        {"network-forward-rm", "network", "rm",      "remove a port forward"},
+        {"network",  "network",  "",            "network inspection and forwards"},
+        {"storage",  "storage",  "",            "storage management (planned)"},
+        {"backend",  "backend",  "",            "execution backend selection (planned)"},
+    };
+    return table;
+}
+
+std::string resolve(const std::string& token) {
+    for (const auto& c : commands()) {
+        if (token == c.canonical) return c.canonical;
+        for (const auto& alias : words(c.aliases))
+            if (token == alias) return c.canonical;
+    }
+    return "";
+}
+
+std::string suggest(const std::string& token) {
+    std::string best;
+    size_t best_d = 100;
+    for (const auto& c : commands()) {
+        size_t d = edit_distance(token, c.canonical);
+        if (d < best_d) {
+            best_d = d;
+            best = c.canonical;
+        }
+        for (const auto& alias : words(c.aliases)) {
+            d = edit_distance(token, alias);
+            if (d < best_d) {
+                best_d = d;
+                best = c.canonical;
+            }
+        }
+    }
+    if (best.empty() || best_d > 3) return "";
+    return best;
+}
+
+bool normalize(std::vector<std::string>& a, std::string& err) {
+    if (a.size() < 2) {
+        err = "no command given";
+        return false;
+    }
+
+    if (a[1] == "help") {
+        if (a.size() < 3) return true;  // main prints top-level usage
+        std::string target = resolve(a[2]);
+        if (target.empty()) {
+            std::string s = suggest(a[2]);
+            err = "unknown command '" + a[2] + "'";
+            if (!s.empty()) err += "\ndid you mean: " + s + "?";
+            return false;
+        }
+        a = {a[0], "help", target};
+        return true;
+    }
+
+    if (is_group(a[1])) {
+        std::string group = a[1];
+        if (a.size() < 3) {
+            err = "group '" + group + "' needs a subcommand";
+            return false;
+        }
+        if (group == "network" && a[2] == "forward" && a.size() >= 4) {
+            std::string nested = "network-forward-" + a[3];
+            bool found = false;
+            for (const auto& c : commands()) {
+                if (c.canonical == nested) { nested = c.canonical; found = true; break; }
+            }
+            if (found) {
+                std::vector<std::string> out;
+                out.push_back(a[0]);
+                out.push_back(nested);
+                for (size_t i = 4; i < a.size(); ++i) out.push_back(a[i]);
+                a = out;
+                return true;
+            }
+            err = "unknown network forward command '" + a[3] + "'";
+            return false;
+        }
+
+        std::string sub;
+        for (const auto& c : commands()) {
+            if (c.group != group) continue;
+            if (a[2] == c.canonical) { sub = c.canonical; break; }
+            for (const auto& alias : words(c.aliases))
+                if (a[2] == alias) { sub = c.canonical; break; }
+            if (!sub.empty()) break;
+        }
+        if (sub.empty()) {
+            std::string s;
+            size_t best_d = 100;
+            for (const auto& c : commands()) {
+                if (c.group != group) continue;
+                size_t d = edit_distance(a[2], c.canonical);
+                if (d < best_d) {
+                    best_d = d;
+                    s = c.canonical;
+                }
+            }
+            err = "unknown command '" + group + " " + a[2] + "'";
+            if (!s.empty() && best_d <= 3) err += "\ndid you mean: " + group + " " + s + "?";
+            return false;
+        }
+        std::vector<std::string> out;
+        out.push_back(a[0]);
+        out.push_back(sub);
+        for (size_t i = 3; i < a.size(); ++i) out.push_back(a[i]);
+        a = out;
+        return true;
+    }
+
+    std::string canonical = resolve(a[1]);
+    if (canonical.empty()) {
+        std::string s = suggest(a[1]);
+        err = "unknown command '" + a[1] + "'";
+        if (!s.empty()) err += "\ndid you mean: " + s + "?";
+        return false;
+    }
+    a[1] = canonical;
+    return true;
+}
+
+void print_usage() {
+    static const char* logo = R"ART( ___  ___  _____ ______   ___      ___   ___  _________   
+|\  \|\  \|\   _ \  _   \|\  \    |\  \ |\  \|\___   ___\ 
+\ \  \\\  \ \  \\\__\ \  \ \  \   \ \  \\_\  \|___ \  \_| 
+ \ \  \\\  \ \  \\|__| \  \ \  \   \ \______  \   \ \  \  
+  \ \  \\\  \ \  \    \ \  \ \  \___\|_____|\  \   \ \  \ 
+   \ \_______\ \__\    \ \__\ \_______\    \ \__\   \ \__\
+    \|_______|\|__|     \|__|\|_______|     \|__|    \|__|
+)ART";
+    std::printf("%s", logo);
+    std::printf("static User-Mode Linux manager for Termux\n\n");
+    std::printf("Usage:\n  uml4t [global flags] <command> [args]\n\n");
+    std::printf("Commands:\n");
+    for (const auto& c : commands()) {
+        if (c.group == "config" || c.group == "profile" || c.group == "network" ||
+            c.group == "storage" || c.group == "backend") continue;
+        std::printf("  %-34s %s\n", c.canonical.c_str(), c.summary.c_str());
+    }
+    std::printf("\nGroups:\n");
+    std::printf("  %-34s %s\n", "instance", "container lifecycle (aliases work directly)");
+    std::printf("  %-34s %s\n", "system", "setup, doctor, version");
+    std::printf("  %-34s %s\n", "config|profile|network|storage|backend", "planned for 2.0");
+    std::printf("\nGlobal flags:\n");
+    std::printf("  %-34s %s\n", "--help", "show this help");
+    std::printf("  %-34s %s\n", "--version", "print version");
+    std::printf("  %-34s %s\n", "--verbose", "verbose output");
+    std::printf("  %-34s %s\n", "--json", "machine-readable output");
+    std::printf("  %-34s %s\n", "--quiet", "minimal output");
+    std::printf("  %-34s %s\n", "--dry-run", "show actions without changing anything");
+    std::printf("  %-34s %s\n", "--no-color", "disable ANSI colors");
+    std::printf("  %-34s %s\n", "--ascii", "ASCII-only glyphs");
+    std::printf("\nStore: ~/.uml4t (override with UML4T_HOME)\n");
+    std::printf("Help:  uml4t help <command>\n");
+}
+
+void print_help(const std::string& canonical) {
+    std::printf("%s\n", help_for(canonical).c_str());
+}
+
+void print_error(const std::string& msg, int code) {
+    if (json) {
+        std::string escaped;
+        for (char ch : msg) {
+            if (ch == '"') escaped += "\\\"";
+            else if (ch == '\\') escaped += "\\\\";
+            else if (ch == '\n') escaped += "\\n";
+            else if (ch == '\r') escaped += "\\r";
+            else escaped += ch;
+        }
+        std::fprintf(stderr, "{\"error\":\"%s\",\"code\":%d}\n", escaped.c_str(), code);
+        return;
+    }
+    std::fprintf(stderr, "error: %s\n", msg.c_str());
+}
+
+}  // namespace cli

@@ -1,4 +1,5 @@
 #include "runtime.hpp"
+#include "cli.hpp"
 #include "store.hpp"
 
 #include <algorithm>
@@ -8,6 +9,7 @@
 #include <cstring>
 #include <fcntl.h>
 #include <fstream>
+#include <iostream>
 #include <signal.h>
 #include <string>
 #include <sys/stat.h>
@@ -23,61 +25,17 @@ static const char* UML4T_VERSION = "1.1.1";
 // helpers
 // ---------------------------------------------------------------------------
 static void usage() {
-    banner("static manager · setup · run · multi-container");
-    std::printf(" %s\n", bold("USAGE").c_str());
-    std::printf("   uml4t [options] <command> [args]\n\n");
-
-    std::printf(" %s\n", bold("SETUP").c_str());
-    std::printf("   %-34s %s\n", "setup [--force]", "fetch kernel, gvproxy, Ubuntu base + guest support");
-    std::printf("   %-34s %s\n", "doctor", "check host tools, checksums and patches");
-    std::printf("   %-34s %s\n\n", "version", "print version");
-
-    std::printf(" %s\n", bold("CONTAINERS").c_str());
-    std::printf("   %-34s %s\n", "create <name> [options]", "make a new persistent container");
-    std::printf("   %-34s %s\n", "ls | list | ps", "list containers and their state");
-    std::printf("   %-34s %s\n", "info <name>", "configuration, disk usage and paths");
-    std::printf("   %-34s %s\n", "rename <old> <new>", "rename a container");
-    std::printf("   %-34s %s\n", "reset <name> [--keep-data]", "rebuild rootfs (and data) from base");
-    std::printf("   %-34s %s\n\n", "rm <name> [--force]", "delete a container and its disks");
-
-    std::printf(" %s\n", bold("RUNNING").c_str());
-    std::printf("   %-34s %s\n", "run <name>", "boot in the foreground (interactive)");
-    std::printf("   %-34s %s\n", "start <name>", "boot detached, stream the kernel log");
-    std::printf("   %-34s %s\n", "stop <name> | --all", "graceful guest poweroff");
-    std::printf("   %-34s %s\n", "restart <name>", "stop then start");
-    std::printf("   %-34s %s\n", "console <name>", "attach to a running guest");
-    std::printf("   %-34s %s\n", "ssh <name> [cmd...]", "SSH into the guest (root / root)");
-    std::printf("   %-34s %s\n", "exec <name> <cmd...>", "run a command through the console");
-    std::printf("   %-34s %s\n\n", "logs <name> [-f] [-n N]", "show the console/kernel log");
-
-    std::printf(" %s\n", bold("CREATE OPTIONS").c_str());
-    std::printf("   %-34s %s\n", "-m, --mem 512M", "guest RAM (default 512M)");
-    std::printf("   %-34s %s\n", "-c, --cpus 1", "guest CPUs (1-64, default 1)");
-    std::printf("   %-34s %s\n", "-s, --disk 2G", "root ext4 image size (default 2G)");
-    std::printf("   %-34s %s\n", "-d, --data 0", "optional second ext4 mounted at /data");
-    std::printf("   %-34s %s\n", "-H, --hostname <name>", "guest hostname (default: device model)");
-    std::printf("   %-34s %s\n", "-p, --ssh-port <port>", "host loopback port for guest :22 (auto)");
-    std::printf("   %-34s %s\n\n", "--no-network", "boot without vec0/gvproxy networking");
-
-    std::printf(" %s\n", bold("GLOBAL OPTIONS").c_str());
-    std::printf("   %-34s %s\n", "-h, --help", "this help");
-    std::printf("   %-34s %s\n", "-v, --version", "print version");
-    std::printf("   %-34s %s\n", "--no-color", "disable ANSI colors");
-    std::printf("   %-34s %s\n\n", "--ascii", "ASCII-only glyphs");
-
-    std::printf(" %s\n", bold("GUEST LOGIN / KEYS").c_str());
-    std::printf("   login:           %s   (change with 'passwd')\n", accent("root / root").c_str());
-    std::printf("   log out:         %s returns to the login prompt\n", accent("exit").c_str());
-    std::printf("   shut down:       %s\n", accent("poweroff -f").c_str());
-    std::printf("   foreground run:  %s shuts the guest down\n", accent("Ctrl-]").c_str());
-    std::printf("   attached console: %s detaches (guest keeps running)\n\n",
-                accent("Ctrl-]").c_str());
-
-    std::printf(" %s\n", dim("store: ~/.uml4t   override with UML4T_HOME=/path").c_str());
-    std::printf(" %s\n", dim("kernel: downstream arm64 UML port, see DISCLAIMER.md").c_str());
+    cli::print_usage();
 }
 
 static void version() {
+    if (cli::json) {
+        std::printf("{\"version\":\"%s\",\"kernel\":\"linux-bionic 7.2.0-rc4\","
+                    "\"base\":\"Ubuntu 26.04.1 LTS\","
+                    "\"network\":\"gvproxy BESS + Dropbear sshd\"}\n",
+                    UML4T_VERSION);
+        return;
+    }
     std::printf("uml4t %s\n", UML4T_VERSION);
     std::printf("  kernel: linux-bionic 7.2.0-rc4 (CI-built downstream arm64 UML port)\n");
     std::printf("  base:   Ubuntu 26.04.1 LTS (arm64)\n");
@@ -92,6 +50,344 @@ static void ensure_setup(Store& store) {
     if (store.base_ready()) return;
     info("no base image yet; running setup");
     store.setup(false);
+}
+
+static bool dry_run_notice(const string& action) {
+    if (!cli::dry_run) return false;
+    info("[dry-run] would " + action);
+    return true;
+}
+
+static bool config_get_value(const Config& c, const string& key, string& out) {
+    if (key == "instance.name") out = c.name;
+    else if (key == "instance.hostname") out = c.hostname;
+    else if (key == "instance.image") out = c.image;
+    else if (key == "instance.created") out = c.created;
+    else if (key == "resources.memory") out = c.mem;
+    else if (key == "resources.cpus") out = std::to_string(c.cpus);
+    else if (key == "resources.root_disk") out = c.disk_size;
+    else if (key == "resources.data_disk") out = c.data_size;
+    else if (key == "backend.type") out = c.backend;
+    else if (key == "backend.kernel") out = c.kernel;
+    else if (key == "backend.kernel_args") out = c.kernel_args;
+    else if (key == "backend.fast_io") out = c.fast_io ? "1" : "0";
+    else if (key == "backend.io_cache") out = std::to_string(c.io_cache_mb);
+    else if (key == "network.mode") out = c.network ? "gvproxy" : "none";
+    else if (key == "network.enabled") out = c.network ? "1" : "0";
+    else if (key == "network.ssh_port") out = std::to_string(c.ssh_port);
+    else if (key == "network.dns") out = join(c.dns, ",");
+    else if (key == "boot.autostart") out = c.autostart ? "1" : "0";
+    else if (key == "boot.init") out = c.init;
+    else if (key == "boot.env") out = join(c.env, ",");
+    else if (key == "boot.ready_timeout") out = std::to_string(c.ready_timeout);
+    else if (key == "logging.level") out = c.log_level;
+    else if (key == "logging.file") out = c.log_file;
+    else if (key == "forward.count") out = std::to_string(c.forwards.size());
+    else return false;
+    return true;
+}
+
+static bool config_set_value(Config& c, const string& key, const string& value,
+                             string& err, bool& restart) {
+    restart = false;
+    if (key == "instance.hostname") c.hostname = sanitize_hostname(value);
+    else if (key == "resources.memory") { c.mem = value; restart = true; }
+    else if (key == "resources.cpus") { c.cpus = std::atoi(value.c_str()); restart = true; }
+    else if (key == "resources.root_disk") { c.disk_size = value; restart = true; }
+    else if (key == "resources.data_disk") { c.data_size = value; restart = true; }
+    else if (key == "backend.type") { c.backend = value; restart = true; }
+    else if (key == "backend.kernel") { c.kernel = value; restart = true; }
+    else if (key == "backend.kernel_args") { c.kernel_args = value; restart = true; }
+    else if (key == "backend.fast_io") { c.fast_io = (value == "1" || value == "true" || value == "yes"); restart = true; }
+    else if (key == "backend.io_cache") { c.io_cache_mb = static_cast<unsigned>(std::atoi(value.c_str())); restart = true; }
+    else if (key == "network.mode") {
+        if (value == "none" || value == "off") c.network = false;
+        else if (value == "gvproxy") c.network = true;
+        else { err = "network.mode must be gvproxy or none"; return false; }
+        restart = true;
+    }
+    else if (key == "network.enabled") { c.network = (value == "1" || value == "true" || value == "yes"); restart = true; }
+    else if (key == "network.ssh_port") { c.ssh_port = std::atoi(value.c_str()); restart = true; }
+    else if (key == "network.dns") { c.dns = split(value, ','); restart = true; }
+    else if (key == "boot.autostart") c.autostart = (value == "1" || value == "true" || value == "yes");
+    else if (key == "boot.init") { c.init = value; restart = true; }
+    else if (key == "boot.env") c.env = split(value, ',');
+    else if (key == "boot.ready_timeout") c.ready_timeout = std::atoi(value.c_str());
+    else if (key == "logging.level") c.log_level = value;
+    else if (key == "logging.file") c.log_file = value;
+    else {
+        err = "unknown key: " + key;
+        return false;
+    }
+    auto errors = cfg::validate(c);
+    if (!errors.empty()) {
+        err = errors.front();
+        return false;
+    }
+    return true;
+}
+
+static void config_restart_hint(const string& name, bool restart) {
+    if (restart)
+        info("restart required: uml4t instance restart " + name);
+}
+
+static int config_interactive_edit(Config& c) {
+    static const char* fields[] = {
+        "instance.hostname", "resources.memory", "resources.cpus",
+        "resources.root_disk", "resources.data_disk", "backend.fast_io",
+        "backend.io_cache", "network.enabled", "network.ssh_port",
+        "network.dns", "boot.autostart", "boot.ready_timeout",
+        "logging.level"
+    };
+    for (;;) {
+        std::printf("Config · %s\n", c.name.c_str());
+        for (size_t i = 0; i < sizeof(fields) / sizeof(fields[0]); ++i) {
+            string value;
+            config_get_value(c, fields[i], value);
+            std::printf("  %2zu. %-24s %s\n", i + 1, fields[i], value.c_str());
+        }
+        std::printf("  q. save and quit\n");
+        std::printf("choice> ");
+        std::fflush(stdout);
+        string line;
+        if (!std::getline(std::cin, line)) return 0;
+        line = trim(line);
+        if (line == "q" || line == "Q") return 0;
+        size_t idx = static_cast<size_t>(std::atoi(line.c_str()));
+        if (idx == 0 || idx > sizeof(fields) / sizeof(fields[0])) {
+            fail("choose 1-13 or q");
+            continue;
+        }
+        std::printf("new value> ");
+        std::fflush(stdout);
+        if (!std::getline(std::cin, line)) return 0;
+        line = trim(line);
+        if (line.empty()) continue;
+        string err;
+        bool restart = false;
+        if (!config_set_value(c, fields[idx - 1], line, err, restart)) {
+            fail(err);
+            continue;
+        }
+        config_restart_hint(c.name, restart);
+    }
+}
+
+static int cmd_config(Store& store, const vector<string>& a) {
+    if (a.size() < 3) throw std::runtime_error("config needs a container name");
+    const string canonical = a[1];
+    const string sub = canonical.substr(std::string("config-").size());
+    const string name = a[2];
+    require_instance(store, name);
+    Config c = store.load(name);
+    fs::path path = store.instance_dir(name) / "config";
+
+    if (sub == "show") {
+        if (cli::json) std::printf("%s\n", cfg::to_json(c).c_str());
+        else std::fputs(cfg::serialize(c).c_str(), stdout);
+        return 0;
+    }
+    if (sub == "get") {
+        if (a.size() < 4) throw std::runtime_error("config get needs a key");
+        string value;
+        if (!config_get_value(c, a[3], value)) {
+            fail("unknown key: " + a[3]);
+            return 1;
+        }
+        std::printf("%s\n", value.c_str());
+        return 0;
+    }
+    if (sub == "set") {
+        if (a.size() < 5) throw std::runtime_error("config set needs a key and a value");
+        string err;
+        bool restart = false;
+        if (!config_set_value(c, a[3], a[4], err, restart)) {
+            fail(err);
+            return 1;
+        }
+        if (!cfg::save(path, c, &err)) {
+            fail(err);
+            return 1;
+        }
+        ok("set " + a[3]);
+        config_restart_hint(name, restart);
+        return 0;
+    }
+    if (sub == "reset") {
+        Config fresh;
+        fresh.name = c.name;
+        fresh.hostname = c.hostname;
+        fresh.created = c.created;
+        string err;
+        if (!cfg::save(path, fresh, &err)) {
+            fail(err);
+            return 1;
+        }
+        ok("config reset to defaults");
+        return 0;
+    }
+    if (sub == "validate") {
+        auto errors = cfg::validate(c);
+        if (errors.empty()) { ok("configuration valid"); return 0; }
+        for (const auto& e : errors) fail(e);
+        return 1;
+    }
+    if (sub == "migrate") {
+        bool migrated = false;
+        Config loaded = cfg::load(path, &migrated);
+        if (!migrated && loaded.schema_version >= 2) {
+            ok("configuration already v2");
+            return 0;
+        }
+        string err;
+        if (!cfg::save(path, loaded, &err)) {
+            fail(err);
+            return 1;
+        }
+        ok("migrated to v2");
+        return 0;
+    }
+    if (sub == "edit") {
+        bool force_interactive = a.size() >= 4 && a[3] == "--interactive";
+        string editor = getenv_or("VISUAL");
+        if (editor.empty()) editor = getenv_or("EDITOR");
+        if (force_interactive || editor.empty() || !isatty(STDIN_FILENO)) {
+            return config_interactive_edit(c);
+        }
+        fs::path tmp = path.string() + ".edit." + std::to_string(static_cast<long>(getpid()));
+        if (!write_file(tmp, cfg::serialize(c), 0600)) {
+            fail("cannot create editor temp file");
+            return 1;
+        }
+        vector<string> cmd;
+        for (const auto& part : split(editor, ' ')) if (!part.empty()) cmd.push_back(part);
+        cmd.push_back(tmp.string());
+        int rc = run_inherit(cmd);
+        if (rc != 0) {
+            fs::remove(tmp);
+            fail("editor exited with status " + std::to_string(rc));
+            return 1;
+        }
+        string err;
+        bool edited_migrated = false;
+        Config edited = cfg::load(tmp, &edited_migrated);
+        auto errors = cfg::validate(edited);
+        if (!errors.empty()) {
+            fail(errors.front());
+            fs::remove(tmp);
+            return 1;
+        }
+        if (!cfg::save(path, edited, &err)) {
+            fail(err);
+            fs::remove(tmp);
+            return 1;
+        }
+        fs::remove(tmp);
+        ok("configuration updated");
+        return 0;
+    }
+    fail("unknown config subcommand: " + sub);
+    return 2;
+}
+
+static int cmd_network(Store& store, const vector<string>& a) {
+    if (a.size() < 3) throw std::runtime_error("network needs a container name");
+    const string canonical = a[1];
+    const string sub = canonical.substr(std::string("network-").size());
+    const string name = a[2];
+    require_instance(store, name);
+    Config c = store.load(name);
+    fs::path path = store.instance_dir(name) / "config";
+
+    if (sub == "inspect") {
+        banner("network · " + c.name);
+        kv("backend", c.network ? "gvproxy (BESS / NAT / DHCP)" : "disabled");
+        if (!c.network) return 0;
+        kv("guest", "192.168.127.2");
+        kv("gateway", "192.168.127.1");
+        kv("dns", join(c.dns, ","));
+        kv("ssh", "127.0.0.1:" + std::to_string(c.ssh_port) + " -> guest :22");
+        rule("forwards");
+        if (c.forwards.empty()) info("none");
+        else for (const auto& r : c.forwards)
+            std::printf("  %s:%d -> 192.168.127.2:%d (%s)\n",
+                        r.host.c_str(), r.host_port, r.guest_port, r.proto.c_str());
+        return 0;
+    }
+
+    if (sub == "dns") {
+        if (a.size() < 4) throw std::runtime_error("network dns needs at least one server");
+        c.dns.clear();
+        for (size_t i = 3; i < a.size(); ++i) c.dns.push_back(a[i]);
+        string err;
+        if (!cfg::save(path, c, &err)) { fail(err); return 1; }
+        ok("dns updated");
+        info("restart required: uml4t instance restart " + name);
+        return 0;
+    }
+
+    if (sub == "forward-add") {
+        ForwardRule r;
+        if (a.size() >= 4 && a[3].find(':') != string::npos) {
+            auto parts = split(a[3], ':');
+            if (parts.size() != 2) { fail("use HOST_PORT:GUEST_PORT"); return 1; }
+            r.host_port = std::atoi(parts[0].c_str());
+            r.guest_port = std::atoi(parts[1].c_str());
+        } else {
+            for (size_t i = 3; i + 1 < a.size(); ++i) {
+                if (a[i] == "--host-port") r.host_port = std::atoi(a[++i].c_str());
+                else if (a[i] == "--guest-port") r.guest_port = std::atoi(a[++i].c_str());
+                else if (a[i] == "--host") r.host = a[++i];
+            }
+        }
+        if (r.host_port < 1024 || r.host_port > 65535) {
+            fail("host port must be 1024-65535 (unprivileged only)");
+            return 1;
+        }
+        if (r.guest_port < 1 || r.guest_port > 65535) {
+            fail("guest port must be 1-65535");
+            return 1;
+        }
+        for (const auto& existing : c.forwards)
+            if (existing.host == r.host && existing.host_port == r.host_port) {
+                fail("host port already forwarded: " + std::to_string(r.host_port));
+                return 1;
+            }
+        r.name = "f" + std::to_string(c.forwards.size() + 1);
+        c.forwards.push_back(r);
+        string err;
+        if (!cfg::save(path, c, &err)) { fail(err); return 1; }
+        ok("forward added: " + r.host + ":" + std::to_string(r.host_port) +
+           " -> guest :" + std::to_string(r.guest_port));
+        info("restart required: uml4t instance restart " + name);
+        return 0;
+    }
+
+    if (sub == "forward-list") {
+        if (c.forwards.empty()) { info("no forwards"); return 0; }
+        for (const auto& r : c.forwards)
+            std::printf("  %s:%d -> 192.168.127.2:%d (%s)\n",
+                        r.host.c_str(), r.host_port, r.guest_port, r.proto.c_str());
+        return 0;
+    }
+
+    if (sub == "forward-rm") {
+        if (a.size() < 4) throw std::runtime_error("network forward rm needs a host port");
+        int port = std::atoi(a[3].c_str());
+        auto before = c.forwards.size();
+        c.forwards.erase(std::remove_if(c.forwards.begin(), c.forwards.end(),
+            [&](const ForwardRule& r) { return r.host_port == port; }), c.forwards.end());
+        if (c.forwards.size() == before) { fail("no forward on host port " + std::to_string(port)); return 1; }
+        string err;
+        if (!cfg::save(path, c, &err)) { fail(err); return 1; }
+        ok("forward removed: " + std::to_string(port));
+        info("restart required: uml4t instance restart " + name);
+        return 0;
+    }
+
+    fail("unknown network subcommand: " + sub);
+    return 2;
 }
 
 static uint64_t disk_usage(const fs::path& p) {
@@ -112,7 +408,83 @@ static string pad_colored(const string& plain, const string& colored, size_t w) 
 
 
 
+static bool g_create_force_wizard = false;
+static bool g_create_no_wizard = false;
+static bool g_create_yes = false;
+static bool g_create_dry_run = false;
+static string g_create_profile;
+
+static void apply_builtin_profile(Config& c, const string& profile) {
+    if (profile.empty() || profile == "custom") return;
+    if (profile == "default") { c.mem = "512M"; c.cpus = 1; c.disk_size = "2G"; }
+    else if (profile == "dev") { c.mem = "1G"; c.cpus = 2; c.disk_size = "4G"; }
+    else if (profile == "build") { c.mem = "2G"; c.cpus = 4; c.disk_size = "8G"; }
+    else if (profile == "fast-io") { c.mem = "512M"; c.cpus = 1; c.disk_size = "2G"; c.fast_io = true; }
+    else if (profile == "minimal") { c.mem = "256M"; c.cpus = 1; c.disk_size = "2G"; c.network = false; }
+    else if (profile == "docker") { c.mem = "1G"; c.cpus = 2; c.disk_size = "8G"; }
+    else throw std::runtime_error("unknown profile: " + profile);
+}
+
+static string prompt_value(const string& label, const string& def) {
+    std::printf("%s [%s]: ", label.c_str(), def.c_str());
+    std::fflush(stdout);
+    string line;
+    if (!std::getline(std::cin, line)) return def;
+    line = trim(line);
+    return line.empty() ? def : line;
+}
+
+static bool run_create_wizard(Config& c) {
+    std::printf("Create wizard · %s\n", c.name.c_str());
+    string profile = prompt_value("profile (default/dev/build/fast-io/minimal/docker/custom)",
+                                  g_create_profile.empty() ? "default" : g_create_profile);
+    apply_builtin_profile(c, profile);
+
+    auto ask = [&](const string& key, const string& label) {
+        string current;
+        config_get_value(c, key, current);
+        string value = prompt_value(label, current);
+        string err;
+        bool restart = false;
+        if (!config_set_value(c, key, value, err, restart)) {
+            fail(err);
+            return false;
+        }
+        return true;
+    };
+
+    if (!ask("resources.memory", "memory")) return false;
+    if (!ask("resources.cpus", "cpus")) return false;
+    if (!ask("resources.root_disk", "root disk")) return false;
+    if (!ask("resources.data_disk", "data disk (0 = none)")) return false;
+    if (!ask("instance.hostname", "hostname")) return false;
+    if (!ask("network.enabled", "network (1/0)")) return false;
+    if (c.network && !ask("network.ssh_port", "ssh port (0 = auto)")) return false;
+    if (!ask("backend.fast_io", "fast I/O (1/0)")) return false;
+
+    std::printf("\nSummary:\n");
+    std::printf("  memory %s · cpus %d · disk %s · network %s · ssh %d\n",
+                c.mem.c_str(), c.cpus, c.disk_size.c_str(), c.network ? "on" : "off", c.ssh_port);
+    string confirm = prompt_value("create now? (y/N)", "n");
+    if (confirm != "y" && confirm != "Y" && confirm != "yes") {
+        info("create cancelled");
+        return false;
+    }
+    return true;
+}
+
+static bool create_has_flags(const vector<string>& a) {
+    for (size_t i = 2; i < a.size(); ++i)
+        if (!a[i].empty() && a[i][0] == '-' && a[i] != "--help" && a[i] != "-h") return true;
+    return false;
+}
+
 static Config parse_create(const vector<string>& a) {
+    g_create_force_wizard = false;
+    g_create_no_wizard = false;
+    g_create_yes = false;
+    g_create_dry_run = false;
+    g_create_profile.clear();
     Config c;
     c.hostname = detect_hostname();
     for (size_t i = 2; i < a.size(); ++i) {
@@ -128,6 +500,13 @@ static Config parse_create(const vector<string>& a) {
         else if (x == "-H" || x == "--hostname") c.hostname = need("--hostname");
         else if (x == "-p" || x == "--ssh-port") c.ssh_port = std::atoi(need("--ssh-port").c_str());
         else if (x == "--no-network") c.network = false;
+        else if (x == "--wizard") g_create_force_wizard = true;
+        else if (x == "--no-wizard") g_create_no_wizard = true;
+        else if (x == "--yes" || x == "-y") g_create_yes = true;
+        else if (x == "--dry-run") g_create_dry_run = true;
+        else if (x == "--profile") g_create_profile = need("--profile");
+        else if (x == "--fast-io") c.fast_io = true;
+        else if (x == "--io-cache") c.io_cache_mb = static_cast<unsigned>(std::atoi(need("--io-cache").c_str()));
         else if (x == "-h" || x == "--help") {
             usage();
             std::exit(0);
@@ -186,25 +565,27 @@ static int cmd_doctor(Store& store, const vector<string>& a) {
 
 static int cmd_create(Store& store, const vector<string>& a) {
     Config cfg = parse_create(a);
-    banner("create · " + cfg.name);
+    if (!g_create_profile.empty()) apply_builtin_profile(cfg, g_create_profile);
+
+    bool wizard = g_create_force_wizard ||
+                  (!g_create_no_wizard && !g_create_yes && !cli::json && !cli::quiet &&
+                   isatty(STDIN_FILENO) && !create_has_flags(a));
+    if (wizard && !run_create_wizard(cfg)) return 1;
+
+    if (g_create_dry_run || cli::dry_run) {
+        std::fputs(cfg::serialize(cfg).c_str(), stdout);
+        return 0;
+    }
+
     ensure_setup(store);
     store.create(cfg);
-    rule("container");
-    kv("name", bold(cfg.name));
-    kv("hostname", cfg.hostname.empty() ? detect_hostname() : cfg.hostname);
-    kv("memory", cfg.mem);
-    kv("cpus", std::to_string(cfg.cpus));
-    kv("root disk", cfg.disk_size);
-    kv("data disk", cfg.data_size == "0" ? "none" : cfg.data_size);
-    kv("network", cfg.network ? "gvproxy (BESS / NAT / DHCP)" : "disabled");
-    if (cfg.network) kv("ssh", "127.0.0.1:" + std::to_string(cfg.ssh_port) + " -> guest :22");
-    kv("image", cfg.image);
-    kv("path", store.instance_dir(cfg.name).string());
-    std::printf("\n");
-    ok("container created");
-    bullet("boot it: " + accent("uml4t run " + cfg.name));
-    if (cfg.network) bullet("ssh in: " + accent("uml4t ssh " + cfg.name));
-    std::printf("\n");
+    banner("create · " + cfg.name);
+    string summary = "created (" + cfg.backend + ", " + cfg.mem + " RAM, " +
+                     std::to_string(cfg.cpus) + " CPUs, " + cfg.disk_size + " disk";
+    if (cfg.network) summary += ", SSH " + std::to_string(cfg.ssh_port);
+    summary += ")";
+    ok(summary);
+    info("next: uml4t start " + cfg.name);
     return 0;
 }
 
@@ -293,22 +674,12 @@ static int cmd_run(Store& store, const vector<string>& a) {
     ensure_setup(store);
     if (runtime_active(store, c.name))
         throw std::runtime_error(c.name + " is already running (use: uml4t console " + c.name + ")");
-    banner("run · " + c.name + " · foreground");
-    kv("hostname", c.hostname);
-    kv("memory", c.mem);
-    kv("cpus", std::to_string(c.cpus));
-    kv("rootfs", store.rootfs_image(c.name).string());
-    if (c.data_size != "0") kv("data", store.data_image(c.name).string());
-    if (c.network)
-        kv("ssh", "127.0.0.1:" + std::to_string(c.ssh_port) + " -> guest :22");
-    else
-        kv("network", "disabled");
-    std::printf("\n");
-    int rc = run_foreground(store, c);
-    std::printf("\n");
-    if (rc == 0) ok(c.name + " powered off");
-    else warn(c.name + " exited with status " + std::to_string(rc));
-    return rc == 0 ? 0 : 1;
+    banner("run · " + c.name + " · attached (Ctrl-] detaches)");
+    int rc = start_detached(store, c, true);
+    if (rc != 0) return rc;
+    rc = attach_console(store, c);
+    if (rc != 0) return rc;
+    return 0;
 }
 
 static int cmd_start(Store& store, const vector<string>& a) {
@@ -535,16 +906,23 @@ int main(int argc, char** argv) {
         if (args[i] == "--no-color") g_color = false;
         else if (args[i] == "--ascii") g_unicode = false;
         else if (args[i] == "--color") force_color = true;
+        else if (args[i] == "--json") cli::json = true;
+        else if (args[i] == "--quiet") cli::quiet = true;
+        else if (args[i] == "--verbose") cli::verbose = true;
+        else if (args[i] == "--dry-run") cli::dry_run = true;
     }
     if (!isatty(STDOUT_FILENO) && !force_color) g_color = false;
     if (std::getenv("NO_COLOR")) g_color = false;
     if (std::getenv("TERM") && string(std::getenv("TERM")) == "dumb") g_color = false;
 
-    // strip global flags so command parsing stays simple
+    // Strip global flags so command parsing stays simple.
     vector<string> a;
     a.push_back(args.empty() ? "uml4t" : args[0]);
     for (size_t i = 1; i < args.size(); ++i) {
-        if (args[i] == "--no-color" || args[i] == "--ascii" || args[i] == "--color") continue;
+        if (args[i] == "--no-color" || args[i] == "--ascii" || args[i] == "--color" ||
+            args[i] == "--json" || args[i] == "--quiet" || args[i] == "--verbose" ||
+            args[i] == "--dry-run")
+            continue;
         a.push_back(args[i]);
     }
 
@@ -554,40 +932,50 @@ int main(int argc, char** argv) {
     }
     const string cmd = a[1];
     if (cmd == "-h" || cmd == "--help" || cmd == "help") {
-        usage();
+        if (a.size() >= 3) cli::print_help(cli::resolve(a[2]));
+        else usage();
         return 0;
     }
-    if (cmd == "-v" || cmd == "--version" || cmd == "version") {
+    if (cmd == "-v" || cmd == "-V" || cmd == "--version" || cmd == "version") {
         version();
         return 0;
     }
 
     try {
         Store store;
-        if (cmd == "setup") return cmd_setup(store, a);
-        if (cmd == "doctor") return cmd_doctor(store, a);
-        if (cmd == "create" || cmd == "new") return cmd_create(store, a);
-        if (cmd == "ls" || cmd == "list" || cmd == "ps") return cmd_list(store, a);
-        if (cmd == "info" || cmd == "inspect") return cmd_info(store, a);
-        if (cmd == "run") return cmd_run(store, a);
-        if (cmd == "start") return cmd_start(store, a);
-        if (cmd == "stop") return cmd_stop(store, a);
-        if (cmd == "restart") return cmd_restart(store, a);
-        if (cmd == "console" || cmd == "attach" || cmd == "shell") return cmd_console(store, a);
-        if (cmd == "ssh") return cmd_ssh(store, a);
-        if (cmd == "exec") return cmd_exec(store, a);
-        if (cmd == "logs" || cmd == "log") return cmd_logs(store, a);
-        if (cmd == "rename" || cmd == "mv") return cmd_rename(store, a);
-        if (cmd == "reset") return cmd_reset(store, a);
-        if (cmd == "rm" || cmd == "remove" || cmd == "delete") return cmd_rm(store, a);
-
-        fail("unknown command: " + cmd);
-        std::printf("\n");
-        info("run 'uml4t help' for the command list");
+        string err;
+        if (!cli::normalize(a, err)) {
+            cli::print_error(err, 2);
+            return 2;
+        }
+        const string canonical = a[1];
+        if (canonical == "setup") return cmd_setup(store, a);
+        if (canonical == "doctor") return cmd_doctor(store, a);
+        if (canonical == "create") return cmd_create(store, a);
+        if (canonical == "list") return cmd_list(store, a);
+        if (canonical == "info") return cmd_info(store, a);
+        if (canonical == "run") return cmd_run(store, a);
+        if (canonical == "start") return cmd_start(store, a);
+        if (canonical == "stop") return cmd_stop(store, a);
+        if (canonical == "restart") return cmd_restart(store, a);
+        if (canonical == "console") return cmd_console(store, a);
+        if (canonical == "ssh") return cmd_ssh(store, a);
+        if (canonical == "exec") return cmd_exec(store, a);
+        if (canonical == "logs") return cmd_logs(store, a);
+        if (canonical == "rename") return cmd_rename(store, a);
+        if (canonical == "reset") return cmd_reset(store, a);
+        if (canonical == "rm") return cmd_rm(store, a);
+        if (starts_with(canonical, "config-")) return cmd_config(store, a);
+        if (starts_with(canonical, "network-")) return cmd_network(store, a);
+        if (canonical == "config" || canonical == "profile" || canonical == "network" ||
+            canonical == "storage" || canonical == "backend") {
+            cli::print_error(canonical + " group is not implemented in this build", 2);
+            return 2;
+        }
+        cli::print_error("unknown command: " + canonical, 2);
         return 2;
     } catch (const std::exception& e) {
-        std::printf("\n");
-        fail(e.what());
+        cli::print_error(e.what(), 1);
         return 1;
     }
 }

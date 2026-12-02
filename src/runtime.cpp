@@ -109,6 +109,7 @@ RuntimePaths runtime_paths(const Store& store, const string& name) {
     r.gvproxy_sock = r.dir / "gvproxy.sock";
     r.gvproxy_log = r.dir / "gvproxy.log";
     r.gvproxy_pid = r.dir / "gvproxy.pid";
+    r.gvproxy_config = r.dir / "gvproxy.yaml";
     return r;
 }
 
@@ -183,6 +184,36 @@ private:
     void apply_winsize();
 };
 
+static string gvproxy_yaml(const Config& cfg, const RuntimePaths& rp, int port) {
+    string y;
+    y += "listen:\n  - " + string("unix://") + rp.gvproxy_sock.string() + "\n";
+    y += "interfaces:\n  bess: " + string("unixpacket://") + rp.bess.string() + "\n";
+    y += "stack:\n";
+    y += "  subnet: 192.168.127.0/24\n";
+    y += "  gatewayIP: 192.168.127.1\n";
+    y += "  deviceIP: 192.168.127.2\n";
+    y += "  hostIP: 192.168.127.254\n";
+    y += "  gatewayMacAddress: 5a:94:ef:e4:0c:dd\n";
+    y += "  dns:\n";
+    y += "    - name: containers.internal.\n      protected: true\n      records:\n";
+    y += "        - name: gateway\n          ip: 192.168.127.1\n";
+    y += "        - name: host\n          ip: 192.168.127.254\n";
+    y += "    - name: docker.internal.\n      protected: true\n      records:\n";
+    y += "        - name: gateway\n          ip: 192.168.127.1\n";
+    y += "        - name: host\n          ip: 192.168.127.254\n";
+    y += "  dnsSearchDomains:\n    - containers.internal\n    - docker.internal\n";
+    y += "  forwards:\n";
+    y += "    \"127.0.0.1:" + std::to_string(port) + "\": \"192.168.127.2:22\"\n";
+    for (const auto& r : cfg.forwards) {
+        y += "    \"" + r.host + ":" + std::to_string(r.host_port) + "\": \"192.168.127.2:" +
+             std::to_string(r.guest_port) + "\"\n";
+    }
+    y += "  nat:\n    \"192.168.127.254\": \"127.0.0.1\"\n";
+    y += "  gatewayVirtualIPs:\n    - 192.168.127.254\n";
+    y += "  dhcpStaticLeases:\n    \"192.168.127.2\": \"5a:94:ef:e4:0c:ee\"\n";
+    return y;
+}
+
 void Supervisor::start_gvproxy() {
     if (!cfg.network) return;
     fs::path exe = store.gvproxy_path();
@@ -205,6 +236,10 @@ void Supervisor::start_gvproxy() {
     string api = "unix://" + rp.gvproxy_sock.string();
     string bess = "unixpacket://" + rp.bess.string();
 
+    if (!cfg.forwards.empty() &&
+        !write_file(rp.gvproxy_config, gvproxy_yaml(cfg, rp, port), 0600))
+        throw std::runtime_error("cannot write gvproxy config: " + rp.gvproxy_config.string());
+
     pid_t pid = fork();
     if (pid < 0) {
         close(log);
@@ -224,10 +259,13 @@ void Supervisor::start_gvproxy() {
         dup2(log, STDOUT_FILENO);
         dup2(log, STDERR_FILENO);
         if (log > 2) close(log);
-        std::vector<string> argv = {
-            exe.string(), "-listen", api, "-listen-bess", bess,
-            "-ssh-port", std::to_string(port),
-        };
+        std::vector<string> argv;
+        if (cfg.forwards.empty()) {
+            argv = {exe.string(), "-listen", api, "-listen-bess", bess,
+                    "-ssh-port", std::to_string(port)};
+        } else {
+            argv = {exe.string(), "-config", rp.gvproxy_config.string()};
+        }
         std::vector<char*> av;
         for (auto& s : argv) av.push_back(const_cast<char*>(s.c_str()));
         av.push_back(nullptr);
@@ -885,7 +923,7 @@ int run_foreground(Store& store, const Config& cfg) {
     return sup.run(-1);
 }
 
-int start_detached(Store& store, const Config& cfg) {
+int start_detached(Store& store, const Config& cfg, bool quiet) {
     RuntimePaths rp = runtime_paths(store, cfg.name);
     uint64_t before = ::file_size(rp.logfile);
     int p[2];
@@ -919,9 +957,9 @@ int start_detached(Store& store, const Config& cfg) {
         fail(line.empty() ? "daemon did not start" : line.substr(4));
         return 1;
     }
-    ok("started " + cfg.name + " (pid " + std::to_string(pid) + ")");
+    if (!quiet) ok("started " + cfg.name + " (pid " + std::to_string(pid) + ")");
     stream_boot_log(rp, before, 20);
-    if (runtime_active(store, cfg.name))
+    if (!quiet && runtime_active(store, cfg.name))
         info("attach with: uml4t console " + cfg.name);
     return 0;
 }

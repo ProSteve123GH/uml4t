@@ -13,6 +13,7 @@ public:
     fs::path cache_dir;
     fs::path base_dir;
     fs::path instances_dir;
+    fs::path profiles_dir;
 
     Store();
 

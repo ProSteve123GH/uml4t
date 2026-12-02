@@ -63,6 +63,29 @@ std::string join_csv(const std::vector<std::string>& v) {
     return join(v, ",");
 }
 
+std::string json_escape(const std::string& s) {
+    std::string out;
+    for (char ch : s) {
+        if (ch == '"') out += "\\\"";
+        else if (ch == '\\') out += "\\\\";
+        else if (ch == '\n') out += "\\n";
+        else if (ch == '\r') out += "\\r";
+        else if (ch == '\t') out += "\\t";
+        else out += ch;
+    }
+    return out;
+}
+
+std::string json_array(const std::vector<std::string>& v) {
+    std::string out = "[";
+    for (size_t i = 0; i < v.size(); ++i) {
+        if (i) out += ",";
+        out += "\"" + json_escape(v[i]) + "\"";
+    }
+    out += "]";
+    return out;
+}
+
 void write_kv(std::string& out, const std::string& key, const std::string& value) {
     out += key + "=" + value + "\n";
 }
@@ -323,6 +346,45 @@ std::string serialize(const Config& c) {
     write_section(out, "logging");
     write_kv(out, "level", c.log_level);
     write_kv(out, "file", c.log_file);
+    return out;
+}
+
+std::string to_json(const Config& c) {
+    std::string out;
+    out += "{\"schema_version\":" + std::to_string(c.schema_version);
+    out += ",\"name\":\"" + json_escape(c.name) + "\"";
+    out += ",\"hostname\":\"" + json_escape(c.hostname) + "\"";
+    out += ",\"image\":\"" + json_escape(c.image) + "\"";
+    out += ",\"created\":\"" + json_escape(c.created) + "\"";
+    out += ",\"memory\":\"" + json_escape(c.mem) + "\"";
+    out += ",\"cpus\":" + std::to_string(c.cpus);
+    out += ",\"root_disk\":\"" + json_escape(c.disk_size) + "\"";
+    out += ",\"data_disk\":\"" + json_escape(c.data_size) + "\"";
+    out += ",\"backend\":\"" + json_escape(c.backend) + "\"";
+    out += ",\"kernel\":\"" + json_escape(c.kernel) + "\"";
+    out += ",\"kernel_args\":\"" + json_escape(c.kernel_args) + "\"";
+    out += ",\"fast_io\":" + std::string(c.fast_io ? "true" : "false");
+    out += ",\"io_cache_mb\":" + std::to_string(c.io_cache_mb);
+    out += ",\"network\":" + std::string(c.network ? "true" : "false");
+    out += ",\"ssh_port\":" + std::to_string(c.ssh_port);
+    out += ",\"dns\":" + json_array(c.dns);
+    out += ",\"autostart\":" + std::string(c.autostart ? "true" : "false");
+    out += ",\"init\":\"" + json_escape(c.init) + "\"";
+    out += ",\"env\":" + json_array(c.env);
+    out += ",\"ready_timeout\":" + std::to_string(c.ready_timeout);
+    out += ",\"log_level\":\"" + json_escape(c.log_level) + "\"";
+    out += ",\"log_file\":\"" + json_escape(c.log_file) + "\"";
+    out += ",\"forwards\":[";
+    for (size_t i = 0; i < c.forwards.size(); ++i) {
+        const auto& r = c.forwards[i];
+        if (i) out += ",";
+        out += "{\"name\":\"" + json_escape(r.name) + "\"";
+        out += ",\"host\":\"" + json_escape(r.host) + "\"";
+        out += ",\"host_port\":" + std::to_string(r.host_port);
+        out += ",\"guest_port\":" + std::to_string(r.guest_port);
+        out += ",\"proto\":\"" + json_escape(r.proto) + "\"}";
+    }
+    out += "]}";
     return out;
 }
 
