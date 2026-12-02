@@ -1000,6 +1000,9 @@ int attach_console(Store& store, const Config& cfg) {
     }
 
     bool tty = isatty(STDIN_FILENO) && isatty(STDOUT_FILENO);
+    // Forward stdin for interactive TTYs and for pipes. The latter makes
+    // scripted login/recovery possible: printf 'root\nroot\n' | uml4t console c.
+    bool read_stdin = tty || !isatty(STDIN_FILENO);
     struct termios saved{};
     if (tty) {
         tcgetattr(STDIN_FILENO, &saved);
@@ -1012,7 +1015,7 @@ int attach_console(Store& store, const Config& cfg) {
         struct pollfd pfds[2];
         int n = 0;
         pfds[n++] = {fd, POLLIN, 0};
-        if (tty) pfds[n++] = {STDIN_FILENO, POLLIN, 0};
+        if (read_stdin) pfds[n++] = {STDIN_FILENO, POLLIN, 0};
         int pr = poll(pfds, n, 200);
         if (pr < 0) {
             if (errno == EINTR) continue;
@@ -1025,7 +1028,7 @@ int attach_console(Store& store, const Config& cfg) {
             if (r <= 0) break;
             write_all(STDOUT_FILENO, buf, static_cast<size_t>(r));
         }
-        if (tty && n > 1 && (pfds[1].revents & POLLIN)) {
+        if (read_stdin && n > 1 && (pfds[1].revents & POLLIN)) {
             char buf[1024];
             ssize_t r = read(STDIN_FILENO, buf, sizeof(buf));
             if (r > 0) {
