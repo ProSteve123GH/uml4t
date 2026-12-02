@@ -912,6 +912,11 @@ void cleanup_orphan_runtime(const Store& store, const string& name) {
     fs::remove(rp.bess, ec);
     fs::remove(rp.gvproxy_sock, ec);
     fs::remove(rp.gvproxy_pid, ec);
+    fs::remove(rp.gvproxy_config, ec);
+    fs::remove(rp.sock, ec);
+    fs::remove(rp.pidfile, ec);
+    fs::remove(rp.guestpid, ec);
+    fs::remove(rp.modefile, ec);
 }
 
 int run_foreground(Store& store, const Config& cfg) {

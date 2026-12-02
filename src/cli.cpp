@@ -103,6 +103,12 @@ std::string help_for(const std::string& c) {
     if (c == "reset") return
         "Usage: uml4t instance reset <name> [--keep-data] [--force]\n"
         "Rebuild rootfs (and by default data) from the base rootfs.\n";
+    if (c == "repair") return
+        "Usage: uml4t instance repair <name> [--init] [--resolv] [--fsck] [--all]\n"
+        "Repair an existing ext4 image in place. Default is --all.\n"
+        "  --init     restore /init and guest helper scripts\n"
+        "  --resolv   replace a dangling /etc/resolv.conf symlink\n"
+        "  --fsck     run e2fsck -fy on the root disk\n";
     if (c == "rm") return
         "Usage: uml4t instance rm <name> [--force]\n"
         "Stop and delete a container, its disks and runtime state.\n";
@@ -169,6 +175,7 @@ const std::vector<Command>& commands() {
         {"logs",     "instance", "log",         "show the console log"},
         {"rename",   "instance", "mv",          "rename a container"},
         {"reset",    "instance", "",            "rebuild a rootfs"},
+        {"repair",   "instance", "",            "repair guest init and ext4 problems"},
         {"rm",       "instance", "remove delete", "delete a container"},
         {"config-show",    "config", "show",              "show configuration"},
         {"config-edit",    "config", "edit",              "edit configuration"},
@@ -358,7 +365,7 @@ void print_error(const std::string& msg, int code) {
         std::fprintf(stderr, "{\"error\":\"%s\",\"code\":%d}\n", escaped.c_str(), code);
         return;
     }
-    std::fprintf(stderr, "error: %s\n", msg.c_str());
+    std::fprintf(stderr, "Error: %s\n", msg.c_str());
 }
 
 }  // namespace cli

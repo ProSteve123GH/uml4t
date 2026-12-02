@@ -420,12 +420,12 @@ void banner(const std::string& subtitle) {
     for (size_t i = 0; i < w; ++i) { top += hor; bot += hor; }
     top += g_unicode ? "╮" : "+";
     bot += g_unicode ? "╯" : "+";
-    std::printf("\n %s\n", accent(top).c_str());
+    std::printf(" %s\n", accent(top).c_str());
     std::printf(" %s  %s%s\n", accent(ver).c_str(), bold(title).c_str(),
                 std::string(w > title.size() + 2 ? w - title.size() - 2 : 0, ' ').c_str());
     if (!subtitle.empty())
         std::printf(" %s  %s%s\n", accent(ver).c_str(), grey(pad_to(subtitle, w - 2)).c_str(), "");
-    std::printf(" %s\n\n", accent(bot).c_str());
+    std::printf(" %s\n", accent(bot).c_str());
 }
 
 void rule(const std::string& title) {
@@ -441,20 +441,30 @@ void rule(const std::string& title) {
     std::printf("  %s%s%s\n", accent(left).c_str(), bold(t).c_str(), grey(right).c_str());
 }
 
+static std::string sentence(std::string s) {
+    for (char& ch : s) {
+        if (std::isalpha(static_cast<unsigned char>(ch))) {
+            ch = static_cast<char>(std::toupper(static_cast<unsigned char>(ch)));
+            break;
+        }
+    }
+    return s;
+}
+
 void ok(const std::string& msg) {
-    std::printf("  %s %s\n", green(g_unicode ? "✔" : "+").c_str(), msg.c_str());
+    std::printf("  %s %s\n", green(g_unicode ? "✔" : "+").c_str(), sentence(msg).c_str());
 }
 void fail(const std::string& msg) {
-    std::printf("  %s %s\n", red(g_unicode ? "✖" : "x").c_str(), msg.c_str());
+    std::printf("  %s %s\n", red(g_unicode ? "✖" : "x").c_str(), sentence(msg).c_str());
 }
 void warn(const std::string& msg) {
-    std::printf("  %s %s\n", yellow(g_unicode ? "!" : "!").c_str(), msg.c_str());
+    std::printf("  %s %s\n", yellow(g_unicode ? "!" : "!").c_str(), sentence(msg).c_str());
 }
 void info(const std::string& msg) {
-    std::printf("  %s %s\n", grey(g_unicode ? "•" : "-").c_str(), msg.c_str());
+    std::printf("  %s %s\n", grey(g_unicode ? "•" : "-").c_str(), sentence(msg).c_str());
 }
 void bullet(const std::string& msg) {
-    std::printf("  %s %s\n", accent(g_unicode ? "➜" : ">").c_str(), msg.c_str());
+    std::printf("  %s %s\n", accent(g_unicode ? "➜" : ">").c_str(), sentence(msg).c_str());
 }
 void kv(const std::string& key, const std::string& value, int key_width) {
     std::printf("  %s %s\n", grey(pad_to(key, key_width)).c_str(), value.c_str());

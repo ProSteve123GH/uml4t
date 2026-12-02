@@ -1,6 +1,7 @@
 #include "runtime.hpp"
 #include "cli.hpp"
 #include "store.hpp"
+#include "guest_files.inc"
 
 #include <algorithm>
 #include <cerrno>
@@ -46,16 +47,19 @@ static void require_instance(Store& store, const string& name) {
     if (!store.exists(name)) throw std::runtime_error("no such container: " + name);
 }
 
+static bool live_instance(Store& store, const string& name) {
+    if (!runtime_active(store, name)) return false;
+    if (!fs::exists(runtime_paths(store, name).sock)) {
+        cleanup_orphan_runtime(store, name);
+        return false;
+    }
+    return true;
+}
+
 static void ensure_setup(Store& store) {
     if (store.base_ready()) return;
     info("no base image yet; running setup");
     store.setup(false);
-}
-
-static bool dry_run_notice(const string& action) {
-    if (!cli::dry_run) return false;
-    info("[dry-run] would " + action);
-    return true;
 }
 
 static bool config_get_value(const Config& c, const string& key, string& out) {
@@ -289,6 +293,100 @@ static int cmd_config(Store& store, const vector<string>& a) {
     }
     fail("unknown config subcommand: " + sub);
     return 2;
+}
+
+static string debugfs_mode(mode_t mode) {
+    char buf[32];
+    std::snprintf(buf, sizeof(buf), "010%o", static_cast<unsigned>(mode & 0777));
+    return buf;
+}
+
+static bool debugfs_write_file(const fs::path& img, const string& guest_path,
+                               const string& content, mode_t mode, string& err) {
+    fs::path tmp = img.string() + ".repair." + std::to_string(static_cast<long>(getpid()));
+    if (!write_file(tmp, content, 0600)) {
+        err = "cannot create repair temp file";
+        return false;
+    }
+    string rcmd = "rm " + guest_path;
+    CmdResult r = run_capture({"debugfs", "-w", "-R", rcmd, img.string()});
+    (void)r;  // absent file is fine
+    string wcmd = "write " + tmp.string() + " " + guest_path;
+    r = run_capture({"debugfs", "-w", "-R", wcmd, img.string()});
+    if (!r.ok()) {
+        err = trim(r.err.empty() ? r.out : r.err);
+        fs::remove(tmp);
+        return false;
+    }
+    string mcmd = "sif " + guest_path + " mode " + debugfs_mode(mode);
+    r = run_capture({"debugfs", "-w", "-R", mcmd, img.string()});
+    fs::remove(tmp);
+    if (!r.ok()) {
+        err = trim(r.err.empty() ? r.out : r.err);
+        return false;
+    }
+    return true;
+}
+
+static int cmd_repair(Store& store, const vector<string>& a) {
+    if (a.size() < 3) throw std::runtime_error("repair needs a container name");
+    const string name = a[2];
+    require_instance(store, name);
+    if (live_instance(store, name))
+        throw std::runtime_error(name + " is running; stop it before repair");
+
+    bool do_init = false, do_resolv = false, do_fsck = false, do_all = false;
+    for (size_t i = 3; i < a.size(); ++i) {
+        if (a[i] == "--init") do_init = true;
+        else if (a[i] == "--resolv") do_resolv = true;
+        else if (a[i] == "--fsck") do_fsck = true;
+        else if (a[i] == "--all") do_all = true;
+        else throw std::runtime_error("unknown repair option: " + a[i]);
+    }
+    if (!do_init && !do_resolv && !do_fsck && !do_all) do_all = true;
+    if (do_all) { do_init = true; do_resolv = true; do_fsck = true; }
+
+    if (cli::dry_run) {
+        info("[dry-run] would repair " + name + " (init=" + (do_init ? "yes" : "no") +
+             ", resolv=" + (do_resolv ? "yes" : "no") + ", fsck=" + (do_fsck ? "yes" : "no") + ")");
+        return 0;
+    }
+
+    Config c = store.load(name);
+    fs::path img = store.rootfs_image(name);
+    banner("repair · " + name);
+    if (do_fsck) {
+        if (which("e2fsck").empty()) warn("e2fsck is missing; skipping filesystem check");
+        else {
+            CmdResult r = run_capture({"e2fsck", "-fy", img.string()}, "Checking ext4 filesystem");
+            if (r.ok()) ok("ext4 filesystem check complete");
+            else warn("e2fsck reported problems: " + trim(r.err.empty() ? r.out : r.err));
+        }
+    }
+    if (do_init) {
+        string err;
+        if (!debugfs_write_file(img, "/init", INIT_SCRIPT, 0755, err)) {
+            fail("cannot repair /init: " + err);
+            return 1;
+        }
+        if (!debugfs_write_file(img, "/usr/local/sbin/poweroff", POWEROFF_SCRIPT, 0755, err) ||
+            !debugfs_write_file(img, "/usr/local/sbin/reboot", REBOOT_SCRIPT, 0755, err) ||
+            !debugfs_write_file(img, "/root/.bashrc", BASHRC_SCRIPT, 0644, err)) {
+            fail("cannot repair guest helper scripts: " + err);
+            return 1;
+        }
+        ok("guest init and helpers restored");
+    }
+    if (do_resolv) {
+        string err;
+        if (!debugfs_write_file(img, "/etc/resolv.conf", "", 0644, err)) {
+            fail("cannot repair /etc/resolv.conf: " + err);
+            return 1;
+        }
+        ok("resolv.conf replaced with a regular file");
+    }
+    info("start with: uml4t start " + name);
+    return 0;
 }
 
 static int cmd_network(Store& store, const vector<string>& a) {
@@ -672,7 +770,7 @@ static int cmd_run(Store& store, const vector<string>& a) {
     if (a.size() < 3) throw std::runtime_error("run needs a container name");
     Config c = store.load(a[2]);
     ensure_setup(store);
-    if (runtime_active(store, c.name))
+    if (live_instance(store, c.name))
         throw std::runtime_error(c.name + " is already running (use: uml4t console " + c.name + ")");
     banner("run · " + c.name + " · attached (Ctrl-] detaches)");
     int rc = start_detached(store, c, true);
@@ -686,7 +784,7 @@ static int cmd_start(Store& store, const vector<string>& a) {
     if (a.size() < 3) throw std::runtime_error("start needs a container name");
     Config c = store.load(a[2]);
     ensure_setup(store);
-    if (runtime_active(store, c.name))
+    if (live_instance(store, c.name))
         throw std::runtime_error(c.name + " is already running");
     banner("start · " + c.name + " · detached");
     if (c.network)
@@ -730,7 +828,7 @@ static int cmd_restart(Store& store, const vector<string>& a) {
 static int cmd_console(Store& store, const vector<string>& a) {
     if (a.size() < 3) throw std::runtime_error("console needs a container name");
     Config c = store.load(a[2]);
-    if (!runtime_active(store, c.name))
+    if (!live_instance(store, c.name))
         throw std::runtime_error(c.name + " is not running (use: uml4t start " + c.name + ")");
     return attach_console(store, c);
 }
@@ -740,7 +838,7 @@ static int cmd_ssh(Store& store, const vector<string>& a) {
     Config c = store.load(a[2]);
     if (!c.network)
         throw std::runtime_error(c.name + " was created with --no-network");
-    if (!runtime_active(store, c.name))
+    if (!live_instance(store, c.name))
         throw std::runtime_error(c.name + " is not running (use: uml4t start " + c.name + ")");
     int port = c.ssh_port > 0 ? c.ssh_port : derive_ssh_port(c.name);
     string known_hosts = (store.instance_dir(c.name) / "ssh_known_hosts").string();
@@ -824,7 +922,7 @@ static int cmd_rename(Store& store, const vector<string>& a) {
     if (a.size() < 4) throw std::runtime_error("rename needs old and new names");
     require_instance(store, a[2]);
     Config c = store.load(a[2]);
-    if (runtime_active(store, c.name))
+    if (live_instance(store, c.name))
         throw std::runtime_error("stop " + c.name + " before renaming it");
     banner("rename · " + a[2] + " → " + a[3]);
     store.rename(a[2], a[3]);
@@ -841,7 +939,7 @@ static int cmd_reset(Store& store, const vector<string>& a) {
         else throw std::runtime_error("unknown reset option: " + a[i]);
     }
     Config c = store.load(a[2]);
-    if (runtime_active(store, c.name)) {
+    if (live_instance(store, c.name)) {
         if (!force)
             throw std::runtime_error(c.name + " is running; stop it or use --force");
         stop_instance(store, c, true);
@@ -880,7 +978,7 @@ static int cmd_rm(Store& store, const vector<string>& a) {
     }
     Config c = store.load(a[2]);
     banner("remove · " + c.name);
-    if (runtime_active(store, c.name)) {
+    if (live_instance(store, c.name)) {
         if (!force)
             throw std::runtime_error(c.name + " is running; stop it or use --force");
         info("stopping " + c.name);
@@ -964,6 +1062,7 @@ int main(int argc, char** argv) {
         if (canonical == "logs") return cmd_logs(store, a);
         if (canonical == "rename") return cmd_rename(store, a);
         if (canonical == "reset") return cmd_reset(store, a);
+        if (canonical == "repair") return cmd_repair(store, a);
         if (canonical == "rm") return cmd_rm(store, a);
         if (starts_with(canonical, "config-")) return cmd_config(store, a);
         if (starts_with(canonical, "network-")) return cmd_network(store, a);
