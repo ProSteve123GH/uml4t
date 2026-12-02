@@ -31,6 +31,13 @@ static void usage() {
 
 static uint64_t disk_usage(const fs::path& p);
 
+// Report a mutating command that was suppressed by global --dry-run.
+static bool dry_run_skip(const string& action) {
+    if (!cli::dry_run) return false;
+    info("Dry-run: would " + action);
+    return true;
+}
+
 static void version() {
     if (cli::json) {
         std::printf("{\"version\":\"%s\",\"kernel\":\"linux-bionic 7.2.0-rc4\","
@@ -212,6 +219,7 @@ static int cmd_config(Store& store, const vector<string>& a) {
             fail(err);
             return 1;
         }
+        if (dry_run_skip("set " + a[3] + " for " + name)) return 0;
         if (!cfg::save(path, c, &err)) {
             fail(err);
             return 1;
@@ -221,6 +229,7 @@ static int cmd_config(Store& store, const vector<string>& a) {
         return 0;
     }
     if (sub == "reset") {
+        if (dry_run_skip("reset configuration of " + name)) return 0;
         Config fresh;
         fresh.name = c.name;
         fresh.hostname = c.hostname;
@@ -246,6 +255,7 @@ static int cmd_config(Store& store, const vector<string>& a) {
             ok("configuration already v2");
             return 0;
         }
+        if (dry_run_skip("migrate configuration of " + name)) return 0;
         string err;
         if (!cfg::save(path, loaded, &err)) {
             fail(err);
@@ -255,11 +265,16 @@ static int cmd_config(Store& store, const vector<string>& a) {
         return 0;
     }
     if (sub == "edit") {
+        if (dry_run_skip("edit configuration of " + name)) return 0;
         bool force_interactive = a.size() >= 4 && a[3] == "--interactive";
         string editor = getenv_or("VISUAL");
         if (editor.empty()) editor = getenv_or("EDITOR");
         if (force_interactive || editor.empty() || !isatty(STDIN_FILENO)) {
-            return config_interactive_edit(c);
+            int rc = config_interactive_edit(c);
+            string err;
+            if (!cfg::save(path, c, &err)) { fail(err); return 1; }
+            ok("configuration updated");
+            return rc;
         }
         fs::path tmp = path.string() + ".edit." + std::to_string(static_cast<long>(getpid()));
         if (!write_file(tmp, cfg::serialize(c), 0600)) {
@@ -477,6 +492,7 @@ static int cmd_network(Store& store, const vector<string>& a) {
         if (a.size() < 4) throw std::runtime_error("network dns needs at least one server");
         c.dns.clear();
         for (size_t i = 3; i < a.size(); ++i) c.dns.push_back(a[i]);
+        if (dry_run_skip("update dns of " + name)) return 0;
         string err;
         if (!cfg::save(path, c, &err)) { fail(err); return 1; }
         ok("dns updated");
@@ -511,6 +527,8 @@ static int cmd_network(Store& store, const vector<string>& a) {
                 fail("host port already forwarded: " + std::to_string(r.host_port));
                 return 1;
             }
+        if (dry_run_skip("add forward " + std::to_string(r.host_port) +
+                         " -> guest :" + std::to_string(r.guest_port) + " for " + name)) return 0;
         r.name = "f" + std::to_string(c.forwards.size() + 1);
         c.forwards.push_back(r);
         string err;
@@ -536,6 +554,7 @@ static int cmd_network(Store& store, const vector<string>& a) {
         c.forwards.erase(std::remove_if(c.forwards.begin(), c.forwards.end(),
             [&](const ForwardRule& r) { return r.host_port == port; }), c.forwards.end());
         if (c.forwards.size() == before) { fail("no forward on host port " + std::to_string(port)); return 1; }
+        if (dry_run_skip("remove forward " + std::to_string(port) + " from " + name)) return 0;
         string err;
         if (!cfg::save(path, c, &err)) { fail(err); return 1; }
         ok("forward removed: " + std::to_string(port));
@@ -729,6 +748,7 @@ static int cmd_profile(Store& store, const vector<string>& a) {
     if (sub == "save") {
         if (a.size() < 4) throw std::runtime_error("profile save needs an instance and a profile name");
         Config c = store.load(a[2]);
+        if (dry_run_skip("save profile " + a[3] + " from " + a[2])) return 0;
         c.name = "profile-" + a[3];
         fs::path p = store.profiles_dir / (a[3] + ".ini");
         string err;
@@ -749,6 +769,7 @@ static int cmd_profile(Store& store, const vector<string>& a) {
         string err;
         auto errors = cfg::validate(c);
         if (!errors.empty()) { fail(errors.front()); return 1; }
+        if (dry_run_skip("apply profile " + a[3] + " to " + c.name)) return 0;
         if (!cfg::save(store.instance_dir(c.name) / "config", c, &err)) { fail(err); return 1; }
         ok("applied profile " + a[3] + " to " + c.name);
         info("restart required: uml4t instance restart " + c.name);
@@ -758,6 +779,7 @@ static int cmd_profile(Store& store, const vector<string>& a) {
         if (a.size() < 3) throw std::runtime_error("profile delete needs a profile name");
         fs::path p = store.profiles_dir / (a[2] + ".ini");
         if (!fs::exists(p)) { fail("no such profile: " + a[2]); return 1; }
+        if (dry_run_skip("delete profile " + a[2])) return 0;
         std::error_code ec;
         fs::remove(p, ec);
         ok("deleted profile " + a[2]);
@@ -777,6 +799,7 @@ static int cmd_setup(Store& store, const vector<string>& a) {
         else if (a[i] == "-h" || a[i] == "--help") { usage(); return 0; }
         else throw std::runtime_error("unknown setup option: " + a[i]);
     }
+    if (dry_run_skip("download and install runtime assets")) return 0;
     banner("setup · install kernel, stub and guest base");
     store.setup(force);
     rule("installed");
@@ -912,9 +935,10 @@ static int cmd_info(Store& store, const vector<string>& a) {
 static int cmd_run(Store& store, const vector<string>& a) {
     if (a.size() < 3) throw std::runtime_error("run needs a container name");
     Config c = store.load(a[2]);
-    ensure_setup(store);
     if (live_instance(store, c.name))
         throw std::runtime_error(c.name + " is already running (use: uml4t console " + c.name + ")");
+    if (dry_run_skip("boot " + c.name + " in the foreground")) return 0;
+    ensure_setup(store);
     banner("run · " + c.name + " · attached (Ctrl-] detaches)");
     int rc = start_detached(store, c, true);
     if (rc != 0) return rc;
@@ -926,9 +950,10 @@ static int cmd_run(Store& store, const vector<string>& a) {
 static int cmd_start(Store& store, const vector<string>& a) {
     if (a.size() < 3) throw std::runtime_error("start needs a container name");
     Config c = store.load(a[2]);
-    ensure_setup(store);
     if (live_instance(store, c.name))
         throw std::runtime_error(c.name + " is already running");
+    if (dry_run_skip("start " + c.name)) return 0;
+    ensure_setup(store);
     banner("start · " + c.name + " · detached");
     if (c.network)
         kv("ssh", "127.0.0.1:" + std::to_string(c.ssh_port) + " -> guest :22");
@@ -942,7 +967,8 @@ static int cmd_stop(Store& store, const vector<string>& a) {
         vector<Config> all = store.list();
         int stopped = 0;
         for (const auto& c : all) {
-            if (!runtime_active(store, c.name)) continue;
+            if (!live_instance(store, c.name)) continue;
+            if (dry_run_skip("stop " + c.name)) { ++stopped; continue; }
             info("stopping " + c.name);
             stop_instance(store, c, true);
             ok(c.name + " stopped");
@@ -953,6 +979,7 @@ static int cmd_stop(Store& store, const vector<string>& a) {
         return 0;
     }
     Config c = store.load(a[2]);
+    if (dry_run_skip("stop " + c.name)) return 0;
     banner("stop · " + c.name);
     stop_instance(store, c);
     std::printf("\n");
@@ -962,6 +989,7 @@ static int cmd_stop(Store& store, const vector<string>& a) {
 static int cmd_restart(Store& store, const vector<string>& a) {
     if (a.size() < 3) throw std::runtime_error("restart needs a container name");
     Config c = store.load(a[2]);
+    if (dry_run_skip("restart " + c.name)) return 0;
     banner("restart · " + c.name);
     stop_instance(store, c, true);
     ensure_setup(store);
@@ -1067,6 +1095,7 @@ static int cmd_rename(Store& store, const vector<string>& a) {
     Config c = store.load(a[2]);
     if (live_instance(store, c.name))
         throw std::runtime_error("stop " + c.name + " before renaming it");
+    if (dry_run_skip("rename " + a[2] + " to " + a[3])) return 0;
     banner("rename · " + a[2] + " → " + a[3]);
     store.rename(a[2], a[3]);
     ok("renamed to " + a[3]);
@@ -1085,8 +1114,9 @@ static int cmd_reset(Store& store, const vector<string>& a) {
     if (live_instance(store, c.name)) {
         if (!force)
             throw std::runtime_error(c.name + " is running; stop it or use --force");
-        stop_instance(store, c, true);
+        if (!cli::dry_run) stop_instance(store, c, true);
     }
+    if (dry_run_skip("reset " + c.name + (keep_data ? " (keeping /data)" : ""))) return 0;
     banner("reset · " + c.name);
     if (!keep_data) {
         warn("this erases the root filesystem" +
@@ -1124,9 +1154,10 @@ static int cmd_rm(Store& store, const vector<string>& a) {
     if (live_instance(store, c.name)) {
         if (!force)
             throw std::runtime_error(c.name + " is running; stop it or use --force");
-        info("stopping " + c.name);
-        stop_instance(store, c, true);
+        if (!cli::dry_run) stop_instance(store, c, true);
+        else info("stopping " + c.name);
     }
+    if (dry_run_skip("remove " + c.name)) return 0;
     uint64_t used = disk_usage(store.rootfs_image(c.name)) +
                     disk_usage(store.data_image(c.name));
     store.remove(c.name);
