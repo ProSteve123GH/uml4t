@@ -103,6 +103,14 @@ fi
 # needed at boot. The manager forwards 127.0.0.1:<port> to this guest :22.
 if [ -x /usr/sbin/dropbear ] && [ -x /usr/bin/dropbearkey ]; then
   mkdir -p /etc/dropbear /run
+  # The base image was unpacked by an unprivileged Android uid, so these files
+  # are not owned by guest root. Dropbear refuses public-key auth in that case.
+  chown 0:0 /root 2>/dev/null || true
+  if [ -d /root/.ssh ]; then
+    chown -R 0:0 /root/.ssh 2>/dev/null || true
+    chmod 0700 /root/.ssh 2>/dev/null || true
+    chmod 0600 /root/.ssh/authorized_keys 2>/dev/null || true
+  fi
   [ -s /etc/dropbear/dropbear_ed25519_host_key ] || \
     dropbearkey -t ed25519 -f /etc/dropbear/dropbear_ed25519_host_key >/dev/null 2>&1
   [ -s /etc/dropbear/dropbear_rsa_host_key ] || \
