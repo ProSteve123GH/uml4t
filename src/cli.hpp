@@ -35,6 +35,9 @@ std::string suggest(const std::string& token);
 void print_usage();
 void print_help(const std::string& canonical);
 
+// Shell completion script for bash, zsh or fish.
+std::string completion(const std::string& shell);
+
 // Compact error output (stderr).
 void print_error(const std::string& msg, int code = 1);
 

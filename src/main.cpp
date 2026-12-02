@@ -29,6 +29,8 @@ static void usage() {
     cli::print_usage();
 }
 
+static uint64_t disk_usage(const fs::path& p);
+
 static void version() {
     if (cli::json) {
         std::printf("{\"version\":\"%s\",\"kernel\":\"linux-bionic 7.2.0-rc4\","
@@ -386,6 +388,63 @@ static int cmd_repair(Store& store, const vector<string>& a) {
         ok("resolv.conf replaced with a regular file");
     }
     info("start with: uml4t start " + name);
+    return 0;
+}
+
+struct ProcStat {
+    long utime = 0, stime = 0, rss_pages = 0, starttime = 0;
+};
+
+static bool read_proc_stat(pid_t pid, ProcStat& out) {
+    bool found = false;
+    string data = read_file(fs::path("/proc") / std::to_string(pid) / "stat", &found);
+    if (!found) return false;
+    auto close = data.rfind(')');
+    if (close == string::npos) return false;
+    vector<string> f = split(trim(data.substr(close + 1)), ' ');
+    // After comm: state(3) ppid(4) ... utime(14) stime(15) ... starttime(22) ... rss(24)
+    auto num = [&](size_t n) -> long {
+        size_t idx = n - 3;
+        return idx < f.size() ? std::atol(f[idx].c_str()) : 0;
+    };
+    out.utime = num(14);
+    out.stime = num(15);
+    out.starttime = num(22);
+    out.rss_pages = num(24);
+    return true;
+}
+
+static int cmd_stats(Store& store, const vector<string>& a) {
+    if (a.size() < 3) throw std::runtime_error("stats needs a container name");
+    Config c = store.load(a[2]);
+    pid_t sup = -1, guest = -1;
+    bool live = runtime_active(store, c.name, &sup, &guest);
+    ProcStat ps;
+    if (sup > 0) read_proc_stat(sup, ps);
+    long rss_kb = ps.rss_pages * static_cast<long>(sysconf(_SC_PAGESIZE)) / 1024;
+    uint64_t root_used = disk_usage(store.rootfs_image(c.name));
+    uint64_t data_used = c.data_size != "0" ? disk_usage(store.data_image(c.name)) : 0;
+
+    if (cli::json) {
+        std::printf("{\"name\":\"%s\",\"state\":\"%s\",\"cpus\":%d,\"memory\":\"%s\","
+                    "\"supervisor\":%d,\"guest\":%d,\"rss_kb\":%ld,"
+                    "\"root_used\":%llu,\"data_used\":%llu,\"ssh_port\":%d}\n",
+                    c.name.c_str(), live ? "running" : "stopped", c.cpus, c.mem.c_str(),
+                    sup, guest, rss_kb,
+                    static_cast<unsigned long long>(root_used),
+                    static_cast<unsigned long long>(data_used), c.ssh_port);
+        return 0;
+    }
+    banner("stats · " + c.name);
+    kv("state", live ? "running" : "stopped");
+    kv("supervisor", sup > 0 ? std::to_string(sup) : "-");
+    kv("guest", guest > 0 ? std::to_string(guest) : "-");
+    kv("memory", c.mem);
+    kv("cpus", std::to_string(c.cpus));
+    if (live) kv("host RSS", std::to_string(rss_kb) + " KiB");
+    kv("root disk", c.disk_size + " (" + human_size(root_used) + " on disk)");
+    if (c.data_size != "0") kv("data disk", c.data_size + " (" + human_size(data_used) + " on disk)");
+    if (c.network) kv("ssh", "127.0.0.1:" + std::to_string(c.ssh_port));
     return 0;
 }
 
@@ -1079,6 +1138,45 @@ static int cmd_rm(Store& store, const vector<string>& a) {
 // ---------------------------------------------------------------------------
 // entry point
 // ---------------------------------------------------------------------------
+static int cmd_ui(Store& store, const vector<string>& a) {
+    (void)a;
+    if (!isatty(STDIN_FILENO)) { usage(); return 0; }
+    for (;;) {
+        std::printf("\033[2J\033[H");
+        std::printf("UML4T · dashboard\n\n");
+        vector<Config> all = store.list();
+        for (size_t i = 0; i < all.size(); ++i) {
+            string state = live_instance(store, all[i].name) ? "running" : "stopped";
+            std::printf("  %2zu. %-20s %-8s %s\n", i + 1, all[i].name.c_str(),
+                        state.c_str(), all[i].mem.c_str());
+        }
+        if (all.empty()) info("no containers yet");
+        std::printf("\n  s <name>  start\n  x <name>  stop\n  c <name>  console\n");
+        std::printf("  l <name>  logs\n  i <name>  info\n  q          quit\n");
+        std::printf("\nchoice> ");
+        std::fflush(stdout);
+        string line;
+        if (!std::getline(std::cin, line)) return 0;
+        line = trim(line);
+        if (line == "q" || line == "Q") return 0;
+        vector<string> parts = split(line, ' ');
+        if (parts.size() < 2) { fail("use: <action> <name>"); continue; }
+        string op = parts[0], name = parts[1];
+        if (!store.exists(name)) { fail("no such container: " + name); continue; }
+        vector<string> av = {"uml4t", op, name};
+        if (op == "s") cmd_start(store, av);
+        else if (op == "x") cmd_stop(store, av);
+        else if (op == "c") cmd_console(store, av);
+        else if (op == "l") cmd_logs(store, av);
+        else if (op == "i") cmd_info(store, av);
+        else fail("unknown action: " + op);
+        std::printf("\npress Enter to continue...");
+        std::fflush(stdout);
+        string dummy;
+        std::getline(std::cin, dummy);
+    }
+}
+
 int main(int argc, char** argv) {
     vector<string> args;
     for (int i = 0; i < argc; ++i) args.push_back(argv[i]);
@@ -1109,6 +1207,11 @@ int main(int argc, char** argv) {
     }
 
     if (a.size() < 2) {
+        if (isatty(STDIN_FILENO)) {
+            Store store;
+            vector<string> av = {"uml4t", "ui"};
+            return cmd_ui(store, av);
+        }
         usage();
         return 0;
     }
@@ -1131,11 +1234,23 @@ int main(int argc, char** argv) {
             return 2;
         }
         const string canonical = a[1];
+        if (canonical == "completion") {
+            if (a.size() < 3) throw std::runtime_error("completion needs bash, zsh or fish");
+            std::fputs(cli::completion(a[2]).c_str(), stdout);
+            return 0;
+        }
+        if (canonical == "__complete") {
+            string prefix = a.size() >= 3 ? a[2] : "";
+            for (const auto& c : store.list())
+                if (starts_with(c.name, prefix)) std::printf("%s\n", c.name.c_str());
+            return 0;
+        }
         if (canonical == "setup") return cmd_setup(store, a);
         if (canonical == "doctor") return cmd_doctor(store, a);
         if (canonical == "create") return cmd_create(store, a);
         if (canonical == "list") return cmd_list(store, a);
         if (canonical == "info") return cmd_info(store, a);
+        if (canonical == "stats") return cmd_stats(store, a);
         if (canonical == "run") return cmd_run(store, a);
         if (canonical == "start") return cmd_start(store, a);
         if (canonical == "stop") return cmd_stop(store, a);
@@ -1147,6 +1262,7 @@ int main(int argc, char** argv) {
         if (canonical == "rename") return cmd_rename(store, a);
         if (canonical == "reset") return cmd_reset(store, a);
         if (canonical == "repair") return cmd_repair(store, a);
+        if (canonical == "ui") return cmd_ui(store, a);
         if (canonical == "rm") return cmd_rm(store, a);
         if (starts_with(canonical, "config-")) return cmd_config(store, a);
         if (starts_with(canonical, "network-")) return cmd_network(store, a);

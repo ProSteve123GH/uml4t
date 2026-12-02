@@ -54,6 +54,13 @@ std::string help_for(const std::string& c) {
     if (c == "doctor") return
         "Usage: uml4t doctor\n"
         "Check store paths, asset checksums, guest patches and host prerequisites.\n";
+    if (c == "completion") return
+        "Usage: uml4t completion bash|zsh|fish\n"
+        "Print a shell completion script to stdout.\n";
+    if (c == "ui") return
+        "Usage: uml4t ui\n"
+        "Open the interactive menu-driven dashboard.\n"
+        "Running `uml4t` with no arguments also opens it on a terminal.\n";
     if (c == "version") return
         "Usage: uml4t version\n"
         "Print the manager version and runtime summary.\n";
@@ -73,6 +80,9 @@ std::string help_for(const std::string& c) {
     if (c == "info") return
         "Usage: uml4t instance info <name>\n"
         "Show configuration, paths, runtime state and disk usage for one container.\n";
+    if (c == "stats") return
+        "Usage: uml4t instance stats <name>\n"
+        "Show runtime state, host RSS, disk usage and SSH port. Use --json for automation.\n";
     if (c == "run") return
         "Usage: uml4t instance run <name>\n"
         "Boot in the foreground and stream the console until the login prompt.\n";
@@ -177,9 +187,13 @@ const std::vector<Command>& commands() {
         {"setup",    "system",   "",            "fetch and verify runtime assets"},
         {"doctor",   "system",   "",            "check store and runtime health"},
         {"version",  "system",   "-v -V",       "print version"},
+        {"completion","system",  "",            "generate shell completion"},
+        {"ui",       "system",   "dashboard",   "menu-driven dashboard"},
+        {"__complete","system",  "",            "internal completion helper"},
         {"create",   "instance", "new",         "create a container"},
         {"list",     "instance", "ls ps",       "list containers"},
         {"info",     "instance", "inspect",     "inspect a container"},
+        {"stats",    "instance", "",            "runtime and storage statistics"},
         {"run",      "instance", "",            "boot in the foreground"},
         {"start",    "instance", "",            "boot detached"},
         {"stop",     "instance", "",            "stop a container"},
@@ -347,6 +361,7 @@ void print_usage() {
     std::printf("Usage:\n  uml4t [global flags] <command> [args]\n\n");
     std::printf("Commands:\n");
     for (const auto& c : commands()) {
+        if (c.canonical.rfind("__", 0) == 0) continue;
         if (c.group == "config" || c.group == "profile" || c.group == "network" ||
             c.group == "storage" || c.group == "backend") continue;
         std::printf("  %-34s %s\n", c.canonical.c_str(), c.summary.c_str());
@@ -386,6 +401,37 @@ void print_error(const std::string& msg, int code) {
         return;
     }
     std::fprintf(stderr, "Error: %s\n", msg.c_str());
+}
+
+std::string completion(const std::string& shell) {
+    std::string all;
+    for (const auto& c : commands()) {
+        if (c.canonical.rfind("__", 0) == 0) continue;
+        all += c.canonical + " ";
+        for (const auto& alias : words(c.aliases)) all += alias + " ";
+    }
+    all += "--help --version --verbose --json --quiet --dry-run --no-color --ascii";
+    if (shell == "bash") {
+        return "_uml4t_complete() {\n"
+               "  local cur=\"${COMP_WORDS[COMP_CWORD]}\"\n"
+               "  COMPREPLY=( $(compgen -W \"" + all + "\" -- \"$cur\") )\n"
+               "}\n"
+               "complete -F _uml4t_complete uml4t\n";
+    }
+    if (shell == "zsh") {
+        return "#compdef uml4t\n"
+               "_uml4t_complete() {\n"
+               "  compadd " + all + "\n"
+               "}\n"
+               "compdef _uml4t_complete uml4t\n";
+    }
+    if (shell == "fish") {
+        std::string out = "complete -c uml4t -f\n";
+        for (const auto& w : words(all))
+            out += "complete -c uml4t -n '__fish_use_subcommand' -a '" + w + "'\n";
+        return out;
+    }
+    return "# unsupported shell: " + shell + "\n";
 }
 
 }  // namespace cli
