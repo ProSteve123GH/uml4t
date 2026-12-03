@@ -900,6 +900,23 @@ static int cmd_create(Store& store, const vector<string>& a) {
 static int cmd_list(Store& store, const vector<string>& a) {
     (void)a;
     vector<Config> all = store.list();
+    if (cli::json) {
+        std::printf("[");
+        bool first = true;
+        for (const auto& c : all) {
+            bool live = runtime_active(store, c.name);
+            if (!first) std::printf(",");
+            first = false;
+            std::printf("{\"name\":\"%s\",\"state\":\"%s\",\"cpus\":%d,\"memory\":\"%s\","
+                        "\"root_disk\":\"%s\",\"data_disk\":\"%s\",\"ssh_port\":%d,"
+                        "\"created\":\"%s\"}",
+                        c.name.c_str(), live ? "running" : "stopped", c.cpus, c.mem.c_str(),
+                        c.disk_size.c_str(), c.data_size.c_str(), c.ssh_port,
+                        c.created.c_str());
+        }
+        std::printf("]\n");
+        return 0;
+    }
     banner("containers · " + std::to_string(all.size()) + " total");
 
     if (all.empty()) {
@@ -947,6 +964,18 @@ static int cmd_info(Store& store, const vector<string>& a) {
     Config c = store.load(a[2]);
     pid_t sup = -1, guest = -1;
     bool live = runtime_active(store, c.name, &sup, &guest);
+    if (cli::json) {
+        std::printf("{\"name\":\"%s\",\"state\":\"%s\",\"hostname\":\"%s\",\"image\":\"%s\","
+                    "\"memory\":\"%s\",\"cpus\":%d,\"root_disk\":\"%s\",\"data_disk\":\"%s\","
+                    "\"network\":%s,\"ssh_port\":%d,\"created\":\"%s\",\"supervisor\":%d,"
+                    "\"guest\":%d,\"directory\":\"%s\",\"rootfs\":\"%s\"}\n",
+                    c.name.c_str(), live ? "running" : "stopped", c.hostname.c_str(),
+                    c.image.c_str(), c.mem.c_str(), c.cpus, c.disk_size.c_str(),
+                    c.data_size.c_str(), c.network ? "true" : "false", c.ssh_port,
+                    c.created.c_str(), sup, guest, store.instance_dir(c.name).string().c_str(),
+                    store.rootfs_image(c.name).string().c_str());
+        return 0;
+    }
     banner("info · " + c.name);
     kv("state", live ? running_badge() : stopped_badge());
     kv("hostname", c.hostname);
