@@ -1,5 +1,7 @@
 #include "store.hpp"
 #include "runtime.hpp"
+#include "sha256.hpp"
+#include "targz.hpp"
 
 #include <algorithm>
 #include <cctype>
@@ -38,11 +40,7 @@ static const char* ROOT_HASH =
     "$6$uml4t$dNwsXH/J2B8pdOh3LYCyps88udFd4CqOJCrPw8WkBe9NsxKWMjKAyenEfolPFi9cKdVYndeMdXL37PP7XAQjj/";
 
 static string sha256_of(const fs::path& p) {
-    CmdResult r = run_capture({"sha256sum", p.string()});
-    if (!r.ok()) return "";
-    std::string s = trim(r.out);
-    auto sp = s.find_first_of(" \t");
-    return sp == string::npos ? s : s.substr(0, sp);
+    return sha256_file(p);
 }
 
 static bool sha_matches(const fs::path& p, const string& expected) {
@@ -138,21 +136,18 @@ static void download_asset(const fs::path& manifest, const string& name,
 }
 
 static void fix_hardlinks(const fs::path& tar_path, const fs::path& rootfs) {
-    CmdResult r = run_capture({"tar", "-tvzf", tar_path.string()},
-                              "Resolving hardlinks (Android blocks them)");
-    if (!r.ok()) throw std::runtime_error("cannot list Ubuntu tarball");
+    std::vector<TarEntry> entries;
+    string err;
+    if (!targz_entries(tar_path, entries, &err))
+        throw std::runtime_error("cannot list Ubuntu tarball: " + err);
     int made = 0;
-    for (const string& line : split(r.out, '\n')) {
-        auto pos = line.find(" link to ");
-        if (pos == string::npos) continue;
-        string left = line.substr(0, pos);
-        string target = trim(line.substr(pos + 9));
-        auto sp = left.find_last_of(' ');
-        if (sp == string::npos) continue;
-        string path = trim(left.substr(sp + 1));
+    for (const auto& e : entries) {
+        if (e.type != '1') continue;
+        string path = e.name, target = e.link;
         if (path.empty() || target.empty()) continue;
+        if (path.front() == '/') path.erase(0, 1);
+        if (target.front() == '/') target.erase(0, 1);
         fs::path dst = rootfs / path;
-        if (!target.empty() && target[0] == '/') target.erase(0, 1);
         std::error_code ec;
         ensure_dir(dst.parent_path());
         fs::remove(dst, ec);

@@ -699,6 +699,24 @@ void Supervisor::loop() {
             g_winch = 0;
             if (fg) apply_winsize();
         }
+        if (child_exited) {
+            // The guest kernel has exited. Hang up the console so attached
+            // clients see EOF and the supervisor can tear the instance down;
+            // otherwise the pty master keeps the loop alive forever and the
+            // instance looks "running" after a guest `poweroff` (stuck).
+            if (master >= 0) {
+                close(master);
+                master = -1;
+            }
+            for (auto& c : clients) {
+                if (c.fd < 0) continue;
+                write_all(c.fd, "\r\n[uml4t] guest exited\r\n");
+                close(c.fd);
+                c.fd = -1;
+            }
+            if (fg) write_all(STDOUT_FILENO, "\n[uml4t] guest exited\n");
+            break;
+        }
         if (child_exited && master < 0 && clients.empty()) break;
 
         auto now = Clock::now();

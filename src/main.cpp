@@ -1,6 +1,7 @@
 #include "runtime.hpp"
 #include "cli.hpp"
 #include "store.hpp"
+#include "targz.hpp"
 #include "guest_files.inc"
 
 #include <algorithm>
@@ -1266,11 +1267,10 @@ static int import_archive(Store& store, const fs::path& archive,
     std::error_code ec;
     fs::remove_all(stage, ec);
     if (!ensure_dir(stage)) throw std::runtime_error("cannot create import staging directory");
-    CmdResult r = run_capture({"tar", "-xzf", archive.string(), "-C", stage.string()},
-                              "Reading " + archive.filename().string());
-    if (!r.ok()) {
+    string unzip_err;
+    if (!targz_extract(archive, stage, &unzip_err)) {
         fs::remove_all(stage, ec);
-        throw std::runtime_error("tar failed: " + trim(r.err.empty() ? r.out : r.err));
+        throw std::runtime_error(unzip_err.empty() ? "cannot read " + archive.string() : unzip_err);
     }
     Config c = cfg::load(stage / "config");
     if (!override_name.empty()) c.name = override_name;
