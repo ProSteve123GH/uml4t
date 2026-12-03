@@ -222,7 +222,7 @@ void Supervisor::start_gvproxy() {
 
     std::error_code ec;
     for (const fs::path& p : {rp.bess, rp.gvproxy_sock, rp.gvproxy_pid,
-                              rp.gvproxy_log})
+                              rp.gvproxy_log, rp.gvproxy_config})
         fs::remove(p, ec);
 
     int log = open(rp.gvproxy_log.c_str(),
