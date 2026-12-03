@@ -6,7 +6,7 @@ truth**; `tools/embed-patches.sh` turns them into C++ string literals in
 
 | File | Guest destination | Purpose |
 |---|---|---|
-| `init` | `/init` | PID 1: mounts pseudo-filesystems, sets hostname, brings up vec0/DHCP, starts Dropbear, prints banner, respawns `agetty`. |
+| `init` | `/init` | PID 1: mounts pseudo-filesystems, sets hostname, brings up vec0/DHCP, starts Dropbear, prints banner, respawns `agetty`. Also applies opt-in `uml4t.fast_io=1` (noatime remount + apt cache in tmpfs). |
 | `poweroff` | `/usr/local/sbin/poweroff` | `sync; syscall(142)` — the UML reboot syscall that powers the VM down cleanly. |
 | `reboot` | `/usr/local/sbin/reboot` | `sync; syscall(142, 0x01234567)` — UML guest reboot. |
 | `bashrc` | `/root/.bashrc` | Colored `user@host:dir#` prompt and aliases. |
@@ -80,7 +80,14 @@ to our helper even though other flags are ignored. We deliberately avoid systemd
 Ubuntu 26.04 uses a hardlink farm in `/usr/bin` (Rust coreutils). Android's `/data`
 filesystem does not permit hardlinks, so `uml4t setup` walks the extracted base and replaces
 each hardlink with a relative symlink before baking it into the ext4 image. The operation is
-idempotent and recorded in `.uml4t-ready` so subsequent `setup` runs are fast.
+idempotent and recorded in `.uml4t-ready` so subsequent `setup` runs are fast. The hardlink
+scan uses the built-in tar.gz reader (no external `tar`).
+
+## Guest exit handling
+
+When the guest runs `poweroff -f`, the UML kernel process exits. The supervisor detects the
+exit, hangs up the console (attached clients see `[uml4t] guest exited`), stops gvproxy and
+cleans the runtime files, so `uml4t info <name>` reports the instance as stopped.
 
 ## Rebuilding / verifying
 

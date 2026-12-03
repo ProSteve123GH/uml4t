@@ -15,8 +15,14 @@ network with NAT/DHCP, and a built-in Dropbear SSH server. No root, no proot, no
 
 ## Features
 
-- 🧱 **One binary** — `setup`, `doctor`, `create`, `ls`, `info`, `run`, `start`, `stop`,
-  `restart`, `console`, `ssh`, `exec`, `logs`, `rename`, `reset`, `rm`, `version`.
+- 🧱 **One binary** — `setup`, `doctor`, `create`, `ls`, `info`, `stats`, `run`, `start`,
+  `stop`, `restart`, `console`, `ssh`, `exec`, `logs`, `rename`, `reset`, `repair`, `rm`,
+  `export`/`import`, `backup`/`restore`, `storage`, `config`, `profile`, `network`,
+  `completion`, `ui`, `version`.
+- 🧺 **Machine-friendly output** — global `--json`, `--verbose`, `--quiet`, `--dry-run`
+  (show actions without changing anything) and shell completion for bash/zsh/fish.
+- 🧯 **`instance repair`** — restore guest init/helpers and fix a dangling
+  `/etc/resolv.conf` or run `e2fsck` straight from the CLI (deep recovery after a crash).
 - 🐧 **Ubuntu 26.04.1 LTS** guest, pinned by SHA-256.
 - 💾 **Persistent sparse ext4** root disk per container + optional second disk mounted at
   `/data`.
@@ -44,7 +50,7 @@ network with NAT/DHCP, and a built-in Dropbear SSH server. No root, no proot, no
 ## Install (Termux, aarch64)
 
 ```sh
-pkg update && pkg install -y e2fsprogs file curl openssh
+pkg update && pkg install -y e2fsprogs tar gzip curl openssh
 mkdir -p "$HOME/.local/bin"
 curl -fL --retry 3 -o "$HOME/.local/bin/uml4t" \
   https://github.com/ProSteve123GH/uml4t/releases/latest/download/uml4t
@@ -55,6 +61,13 @@ uml4t version
 uml4t setup                            # kernel + gvproxy + rootfs + guest support
 uml4t doctor
 ```
+
+**Self-contained runtime.** Asset checksums are verified with a built-in SHA-256
+implementation, and archive listing/imports use a built-in tar.gz reader (public-domain
+miniz `tinfl`), so `sha256sum`, `tar -t` and `gzip` are not needed at runtime. External
+tools remain only where they are unavoidable: `curl` for `setup` downloads, e2fsprogs
+(`mke2fs`/`e2fsck`/`resize2fs`) for disk create/grow/repair, and the optional `ssh` client
+for `uml4t ssh`.
 
 The stable release contains only `uml4t` and `SHA256SUMS`. The runtime payload lives in a
 separate **`runtime-assets`** release: `linux-bionic`, `stub_exe`, `gvproxy-linux-arm64`,
@@ -201,7 +214,20 @@ uml4t rm qa                 # stop + delete everything
 | `uml4t logs <name>` | Follow `console.log`. |
 | `uml4t rename <old> <new>` | Rename a stopped container. |
 | `uml4t reset <name>` | Delete and recreate guest disks from the base. |
+| `uml4t repair <name> [--init] [--resolv] [--fsck]` | Repair a broken image in place. |
 | `uml4t rm <name>` | Stop and delete a container. |
+| `uml4t stats <name>` | Runtime state, host RSS, disk usage, SSH port (`--json`). |
+| `uml4t export <name> [out.tar.gz]` | Write config + ext4 disks as one archive. |
+| `uml4t import <in.tar.gz> [--name x] [--force]` | Restore an instance. |
+| `uml4t backup <name>` | Timestamped copy under `~/.uml4t/backups/`. |
+| `uml4t restore <in.tar.gz> [--name x] [--force]` | Restore from a backup. |
+| `uml4t storage usage [name]` | Store, base rootfs and per-instance disk usage. |
+| `uml4t storage grow <name> <size> [--data]` | Grow a stopped instance's ext4 disk. |
+| `uml4t config <show/get/set/reset/validate/migrate/edit> <name>` | Tune settings. |
+| `uml4t profile <list/show/save/apply/delete>` | Built-in and saved presets. |
+| `uml4t network <inspect/dns/forward add|list|rm> <name>` | Networking and port forwards. |
+| `uml4t completion bash\|zsh\|fish` | Print a shell completion script. |
+| `uml4t ui` | Interactive menu-driven dashboard (bare `uml4t` opens it on a TTY). |
 | `uml4t version` | Version and provenance. |
 
 ### `create` flags
@@ -215,9 +241,34 @@ uml4t rm qa                 # stop + delete everything
 | `-H, --hostname NAME` | device model | Guest hostname (sanitized to RFC-1123-ish). |
 | `-p, --ssh-port PORT` | auto `22000–29999` | Host loopback port forwarded to guest `:22`. |
 | `--no-network` | off | Don't start gvproxy or attach `vec0`. |
+| `--fast-io` | off | Opt-in: `noatime` remount + apt cache in tmpfs (see below). |
+| `--io-cache MB` | `128` | Host block cache hint (8–4096 MB). |
+| `--profile NAME` | — | Start from a built-in or saved profile. |
 
-Global flags: `--no-color`, `--ascii` (disable Unicode glyphs). Put them before the
-subcommand, e.g. `uml4t --no-color ls`.
+Global flags: `--no-color`, `--ascii`, `--json`, `--quiet`, `--verbose`, `--dry-run`.
+Put them before the subcommand, e.g. `uml4t --dry-run config set ubuntu memory 1G` shows the
+change without writing it.
+
+### Port forwarding
+
+The guest SSH forward is created automatically. For additional host→guest forwards,
+stop the instance and add an unprivileged port (1024–65535 only):
+
+```sh
+uml4t network forward add ubuntu 8080:80
+uml4t network forward list ubuntu
+uml4t network inspect ubuntu
+```
+
+Forwards are written to a gvproxy YAML only when they exist; the default CLI invocation is
+unchanged otherwise. Restart the instance for changes to apply.
+
+### Fast I/O (`--fast-io`)
+
+An opt-in reduce-disk-wear mode. On boot the guest remounts the root disk with
+`noatime,nodiratime` and keeps `/var/cache/apt/archives` on a tmpfs (RAM). `--fast-io`
+drives writes into memory for package installs and log churn. Journal-off is deliberately
+**not** enabled, so crashes stay recoverable.
 
 ---
 
@@ -249,13 +300,17 @@ not the stable release and is not marked "latest".
 ```
 src/
   util.hpp/.cpp        colors, spinners, device/hostname detection, shell helpers
+  sha256.hpp/.cpp      native SHA-256 for asset verification
+  targz.hpp/.cpp       native tar.gz reader (gzip header + tinfl inflate + tar parse)
   store.hpp/.cpp       asset manifest/downloads, rootfs patching, ext4 images, config
   runtime.hpp/.cpp     supervisor, PTY, gvproxy lifecycle, control socket, SSH attach
+  cli.hpp/.cpp         command registry, aliases, help, completion, output
   main.cpp             CLI dispatch and presentation
   guest_files.inc      GENERATED from patches/guest/ — do not edit
-patches/guest/         init (network + Dropbear), poweroff, reboot, bashrc
+patches/guest/         init (network + Dropbear + fast-io), poweroff, reboot, bashrc
 ci/kernel/             pinned UML config + build helpers
 tools/embed-patches.sh generates src/guest_files.inc
+tools/miniz_tinfl.{c,h} public-domain inflate (vendored), linked statically
 .github/workflows/     build, stable release and runtime-assets pipelines
 ```
 
