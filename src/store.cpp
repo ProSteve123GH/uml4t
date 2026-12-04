@@ -1,4 +1,5 @@
 #include "store.hpp"
+#include "arch.hpp"
 #include "runtime.hpp"
 #include "sha256.hpp"
 #include "targz.hpp"
@@ -18,13 +19,28 @@
 using std::string;
 using std::vector;
 
-static const char* BASE_TAG = "ubuntu-26.04.1-net6-systemd-dns";
+static const char* BASE_TAG = arch::base_tag;
 
-// Real systemd for `create --init systemd`. Pinned from Ubuntu 26.04.1 arm64.
-// Prefer the persistent runtime-assets release; fall back to Ubuntu ports.
-static const char* SYSTEMD_DEBS_FALLBACK =
-    "https://ports.ubuntu.com/ubuntu-ports/pool/main/s/systemd/";
+// Real systemd for `create --init systemd`, pinned from Ubuntu 26.04.1.
+// Prefer the arch-specific runtime-assets release; fall back to the distro
+// pool (Ubuntu ports for arm64, the main archive for amd64).
 struct SystemdDeb { const char* file; const char* sha; };
+#if UML4T_ARCH_X86_64
+static const SystemdDeb SYSTEMD_DEBS[] = {
+    {"libsystemd0_262.1-1ubuntu1_amd64.deb",
+     "d7d6224f59da52b0bf3b912cd3afc134d8f52dc4659634ea0cc7c64eb948c841"},
+    {"libudev1_262.1-1ubuntu1_amd64.deb",
+     "4e9851a3657b6321238e70725f4d3e8f8c17c1608c401d2500b39ed7fe3bdc05"},
+    {"libsystemd-shared_262.1-1ubuntu1_amd64.deb",
+     "4acc432f767d5b63e483d1d4df4a9423195bc669235f5182e831dd75375cd083"},
+    {"systemd_262.1-1ubuntu1_amd64.deb",
+     "88fc938515b9217f91d0d3c20530aac88caec0c8dbd76bf8aff5ec2185969032"},
+    {"systemd-sysv_262.1-1ubuntu1_amd64.deb",
+     "6957f8b7eb97848f7bb76d47eadd6eaf480ee7b46f252020c034681df3332812"},
+    {"udev_262.1-1ubuntu1_amd64.deb",
+     "61b9dfe0feb595b998814b5aeeebd76cffdbb958e3442d66c5fac6251c8e7d63"},
+};
+#else
 static const SystemdDeb SYSTEMD_DEBS[] = {
     {"libsystemd0_262.1-1ubuntu1_arm64.deb",
      "631e26b1af7d052f84f3a0940b6e160aa63f95254c7872bd814108a67db87fb9"},
@@ -39,20 +55,20 @@ static const SystemdDeb SYSTEMD_DEBS[] = {
     {"udev_262.1-1ubuntu1_arm64.deb",
      "3b529b473f1dfd26faa22e5cff8eceea93706723108ccaa6c6ebbc55c05dedde"},
 };
+#endif
 
 // Kernel, loader, rootfs mirror, userspace network stack and guest support
-// files live in their own GitHub release. That keeps the normal "latest"
-// release small and makes the runtime payload independently replaceable.
+// files live in their own per-arch GitHub release. That keeps the normal
+// "latest" release small and lets the payload be replaced independently.
 // A SHA256SUMS asset in the same release is the manifest for all of them.
-static const char* ASSETS_TAG = "runtime-assets";
-static const char* ASSETS_BASE =
-    "https://github.com/ProSteve123GH/uml4t/releases/download/runtime-assets/";
-static const char* MANIFEST_ASSET = "SHA256SUMS";
-static const char* KERNEL_ASSET = "linux-bionic";
-static const char* STUB_ASSET = "stub_exe";
-static const char* GVPROXY_ASSET = "gvproxy-linux-arm64";
-static const char* UBUNTU_ASSET = "ubuntu-base-26.04.1-base-arm64.tar.gz";
-static const char* SUPPORT_ASSET = "guest-support.tar.gz";
+static const char* ASSETS_TAG = arch::assets_tag;
+static const char* ASSETS_BASE = arch::assets_base;
+static const char* MANIFEST_ASSET = arch::manifest_asset;
+static const char* KERNEL_ASSET = arch::kernel_asset;
+static const char* STUB_ASSET = arch::stub_asset;
+static const char* GVPROXY_ASSET = arch::gvproxy_asset;
+static const char* UBUNTU_ASSET = arch::ubuntu_asset;
+static const char* SUPPORT_ASSET = arch::support_asset;
 
 // Default guest credential: root / root. The guest is a single-user dev
 // environment; change it inside with `passwd`. See DISCLAIMER.md.
@@ -246,6 +262,18 @@ static void install_guest_support(const fs::path& rootfs, const fs::path& tar) {
     }
 }
 
+// The shutdown helpers use a raw reboot syscall number, which differs between
+// arm64 (142) and x86_64 (169). Both variants share one embedded source with a
+// placeholder so the generated guest files stay identical for arm64 installs.
+static string guest_script(const char* body) {
+    const string token = "@U4T_REBOOT_NR@";
+    string out(body);
+    for (size_t p = out.find(token); p != string::npos;
+         p = out.find(token, p + string(arch::reboot_nr).size()))
+        out.replace(p, token.size(), arch::reboot_nr);
+    return out;
+}
+
 static void install_systemd(const fs::path& cache, const fs::path& rootfs) {
     for (const auto& d : SYSTEMD_DEBS) {
         fs::path deb = cache / d.file;
@@ -253,7 +281,7 @@ static void install_systemd(const fs::path& cache, const fs::path& rootfs) {
             download(string(ASSETS_BASE) + d.file, deb, d.sha,
                      string("systemd component ") + d.file);
         } catch (...) {
-            download(string(SYSTEMD_DEBS_FALLBACK) + d.file, deb, d.sha,
+            download(string(arch::systemd_fallback) + d.file, deb, d.sha,
                      string("systemd component ") + d.file);
         }
         CmdResult x = run_capture({"dpkg-deb", "-x", deb.string(), rootfs.string()},
@@ -312,7 +340,8 @@ void Store::setup(bool force) {
     fs::path stub = stub_path();
     fs::path gvproxy = gvproxy_path();
     download_asset(manifest, KERNEL_ASSET, kernel,
-                   "UML kernel 7.2.0-rc4 (arm64, custom CI build)");
+                   string("UML kernel 7.2.0-rc4 (") + arch::name +
+                       (arch::x86_64 ? ", mainline CI build)" : ", custom CI build)"));
     download_asset(manifest, STUB_ASSET, stub, "loader stub");
     download_asset(manifest, GVPROXY_ASSET, gvproxy, "gvproxy userspace network stack");
     if (chmod(kernel.c_str(), 0755) != 0 || chmod(stub.c_str(), 0755) != 0 ||
@@ -321,7 +350,8 @@ void Store::setup(bool force) {
 
     fs::path tar_path = cache_dir / UBUNTU_ASSET;
     fs::path support_tar = cache_dir / SUPPORT_ASSET;
-    download_asset(manifest, UBUNTU_ASSET, tar_path, "Ubuntu 26.04.1 base (arm64 mirror)");
+    download_asset(manifest, UBUNTU_ASSET, tar_path,
+                   string("Ubuntu 26.04.1 base (") + arch::name + " mirror)");
     download_asset(manifest, SUPPORT_ASSET, support_tar,
                    "guest BusyBox + Dropbear support");
 
@@ -351,8 +381,8 @@ void Store::setup(bool force) {
     if (!write_file(tmp / "init", INIT_SCRIPT, 0755))
         throw std::runtime_error("cannot write guest /init");
     ensure_dir(tmp / "usr/local/sbin");
-    if (!write_file(tmp / "usr/local/sbin/poweroff", POWEROFF_SCRIPT, 0755) ||
-        !write_file(tmp / "usr/local/sbin/reboot", REBOOT_SCRIPT, 0755))
+    if (!write_file(tmp / "usr/local/sbin/poweroff", guest_script(POWEROFF_SCRIPT), 0755) ||
+        !write_file(tmp / "usr/local/sbin/reboot", guest_script(REBOOT_SCRIPT), 0755))
         throw std::runtime_error("cannot write guest shutdown helpers");
     if (!write_file(tmp / "root/.bashrc", BASHRC_SCRIPT, 0644))
         throw std::runtime_error("cannot write guest /root/.bashrc");
@@ -637,7 +667,9 @@ std::vector<std::string> Store::kernel_argv(const Config& cfg) const {
     a.push_back("root=/dev/ubda");
     a.push_back("rw");
     a.push_back("init=" + (cfg.init.empty() ? string("/init") : cfg.init));
-    a.push_back("stub_exe=" + stub_path().string());
+    // The arm64 UML fork takes an external SKAS stub; mainline x86_64 UML
+    // embeds it in the kernel image and ignores this parameter.
+    if (!arch::x86_64) a.push_back("stub_exe=" + stub_path().string());
     a.push_back("uml4t.hostname=" + (cfg.hostname.empty() ? detect_hostname() : cfg.hostname));
     if (cfg.fast_io) {
         // Opt-in marker for /init: it tries a noatime remount and puts apt's

@@ -1,4 +1,5 @@
 #include "runtime.hpp"
+#include "arch.hpp"
 
 #include <algorithm>
 #include <cerrno>
@@ -119,8 +120,8 @@ bool runtime_active(const Store& store, const string& name, pid_t* supervisor,
     pid_t s = read_pid(r.pidfile);
     pid_t g = read_pid(r.guestpid);
     bool s_alive = s > 0 && pid_alive(s) &&
-                   (process_matches(s, "uml4t") || process_matches(s, "linux-bionic"));
-    bool g_alive = g > 0 && pid_alive(g) && process_matches(g, "linux-bionic");
+                   (process_matches(s, "uml4t") || process_matches(s, arch::kernel_asset));
+    bool g_alive = g > 0 && pid_alive(g) && process_matches(g, arch::kernel_asset);
     if (supervisor) *supervisor = s_alive ? s : -1;
     if (guest) *guest = g_alive ? g : -1;
     return s_alive || g_alive;

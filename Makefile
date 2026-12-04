@@ -3,7 +3,7 @@
 PREFIX ?= $(HOME)/.local
 BIN    := build/uml4t
 SRC    := src/util.cpp src/store.cpp src/runtime.cpp src/main.cpp \
-          src/util.hpp src/store.hpp src/runtime.hpp
+          src/arch.hpp src/util.hpp src/store.hpp src/runtime.hpp
 PATCHES := $(wildcard patches/guest/*)
 
 all: $(BIN)

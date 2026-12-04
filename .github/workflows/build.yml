@@ -25,11 +25,15 @@ jobs:
           ./tools/embed-patches.sh
           git diff --exit-code -- src/guest_files.inc
 
-      - name: Build static aarch64 binary
+      - name: Build static aarch64 binary (Termux / Android)
         run: ./build.sh
 
-      - name: Record checksum
-        run: sha256sum build/uml4t | tee build/uml4t.sha256
+      - name: Build static x86_64 binary (Linux)
+        run: TARGET=x86_64-linux-musl OUT=build/uml4t-x86_64 ./build.sh
+
+      - name: Record checksums
+        run: |
+          sha256sum build/uml4t build/uml4t-x86_64 > build/SHA256SUMS
 
       - name: Upload aarch64 artifact
         uses: actions/upload-artifact@v4
@@ -37,5 +41,14 @@ jobs:
           name: uml4t-aarch64
           path: |
             build/uml4t
-            build/uml4t.sha256
+            build/SHA256SUMS
+          if-no-files-found: error
+
+      - name: Upload x86_64 artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: uml4t-x86_64
+          path: |
+            build/uml4t-x86_64
+            build/SHA256SUMS
           if-no-files-found: error

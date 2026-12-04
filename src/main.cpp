@@ -1,4 +1,5 @@
 #include "runtime.hpp"
+#include "arch.hpp"
 #include "cli.hpp"
 #include "store.hpp"
 #include "targz.hpp"
@@ -23,7 +24,7 @@
 using std::string;
 using std::vector;
 
-static const char* UML4T_VERSION = "1.2.0";
+static const char* UML4T_VERSION = "1.3.0";
 
 // ---------------------------------------------------------------------------
 // helpers
@@ -74,15 +75,16 @@ static string archive_stamp() {
 
 static void version() {
     if (cli::json) {
-        std::printf("{\"version\":\"%s\",\"kernel\":\"linux-bionic 7.2.0-rc4\","
+        std::printf("{\"version\":\"%s\",\"kernel\":\"%s 7.2.0-rc4\",\"arch\":\"%s\","
                     "\"base\":\"Ubuntu 26.04.1 LTS\","
                     "\"network\":\"gvproxy BESS + Dropbear sshd\"}\n",
-                    UML4T_VERSION);
+                    UML4T_VERSION, arch::kernel_asset, arch::name);
         return;
     }
-    std::printf("uml4t %s\n", UML4T_VERSION);
-    std::printf("  kernel: linux-bionic 7.2.0-rc4 (CI-built downstream arm64 UML port)\n");
-    std::printf("  base:   Ubuntu 26.04.1 LTS (arm64)\n");
+    std::printf("uml4t %s (%s)\n", UML4T_VERSION, arch::name);
+    std::printf("  kernel: %s 7.2.0-rc4 (%s CI build)\n", arch::kernel_asset,
+                arch::x86_64 ? "mainline x86_64 UML" : "downstream arm64 UML port");
+    std::printf("  base:   Ubuntu 26.04.1 LTS (%s)\n", arch::name);
     std::printf("  net:    gvproxy BESS userspace stack + Dropbear sshd\n");
 }
 

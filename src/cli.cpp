@@ -1,4 +1,5 @@
 #include "cli.hpp"
+#include "arch.hpp"
 #include "util.hpp"
 
 #include <algorithm>
@@ -458,7 +459,9 @@ void print_usage() {
     std::printf("   ssh details:     %s from the console\n\n", accent("Ctrl-$").c_str());
 
     std::printf(" %s\n", dim("store: ~/.uml4t   override with UML4T_HOME=/path").c_str());
-    std::printf(" %s\n", dim("kernel: downstream arm64 UML port, see DISCLAIMER.md").c_str());
+    std::printf(" %s\n", dim(std::string("kernel: ") +
+                              (arch::x86_64 ? "mainline x86_64 UML" : "downstream arm64 UML port") +
+                              ", see DISCLAIMER.md").c_str());
 }
 
 void print_help(const std::string& canonical) {

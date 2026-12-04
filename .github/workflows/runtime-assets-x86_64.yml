@@ -1,0 +1,282 @@
+name: runtime-assets-x86_64
+
+# Persistent, non-stable payload for the x86_64 Linux manager build. This is a
+# separate release from `runtime-assets` (Android/arm64) so the two variants
+# never overwrite each other's kernel, base image or manifest. The normal
+# stable release (v*) contains only the manager binaries and their checksums.
+on:
+  workflow_dispatch:
+  push:
+    branches: [termux]
+    paths:
+      - ".github/workflows/runtime-assets-x86_64.yml"
+      - "ci/kernel/**"
+
+permissions:
+  contents: write
+
+env:
+  # Mainline UML is x86-only; pin the same v7.2-rc4 base as the arm64 fork.
+  KSRC: https://github.com/torvalds/linux.git
+  KERNEL_COMMIT: "1590cf0329716306e948a8fc29f1d3ee87d3989f"
+  KBUILD_BUILD_TIMESTAMP: "Thu Oct 23 23:21:58 UTC 2026"
+  KBUILD_BUILD_USER: uml4t
+  KBUILD_BUILD_HOST: ci.runtime-assets
+  UBUNTU_URL: "https://cdimage.ubuntu.com/ubuntu-base/releases/26.04/release/ubuntu-base-26.04.1-base-amd64.tar.gz"
+  UBUNTU_SHA: "a496a960472ce474a59590b8987d3a1135d3cbef1991f3b1abe8cacfea8bf85a"
+  GVPROXY_URL: "https://github.com/containers/gvisor-tap-vsock/releases/download/v0.9.0/gvproxy-linux-amd64"
+  GVPROXY_SHA: "95c0ee5b5e5d401094ed58ac2f984ba5e935c2cb416c8752329fcfacb721aa9a"
+  BUSYBOX_URL: "https://archive.ubuntu.com/ubuntu/pool/main/b/busybox/busybox-static_1.37.0-7ubuntu1_amd64.deb"
+  BUSYBOX_SHA: "fd605342f62268753076aa7d9321ff098b36ba53e47434145a9aedc28fd141a4"
+  DROPBEAR_URL: "https://archive.ubuntu.com/ubuntu/pool/universe/d/dropbear/dropbear-bin_2025.89-1_amd64.deb"
+  DROPBEAR_SHA: "cbe40aab19314737e944d07c66dad3b54cb77a4c70d34b592f228470d433da02"
+  TOMCRYPT_URL: "https://archive.ubuntu.com/ubuntu/pool/universe/libt/libtomcrypt/libtomcrypt1_1.18.2+dfsg-7build2_amd64.deb"
+  TOMCRYPT_SHA: "108fc3bf6c54398c610907be317272a0b54cfaf9c49588fa9bc91aa8f24f326f"
+  TOMMATH_URL: "https://archive.ubuntu.com/ubuntu/pool/universe/libt/libtommath/libtommath1_1.3.0-1build1_amd64.deb"
+  TOMMATH_SHA: "1aff68d374c636a86dcfc367a7bd1bdd9247d687f8c74e183e80f7fb3b3397ce"
+
+jobs:
+  kernel:
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Clone pinned mainline UML source
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/ksrc"
+          git clone --filter=blob:none --no-checkout "$KSRC" "$RUNNER_TEMP/ksrc"
+          cd "$RUNNER_TEMP/ksrc"
+          git fetch --depth 1 origin "$KERNEL_COMMIT"
+          git checkout -q "$KERNEL_COMMIT"
+          test "$(git rev-parse HEAD)" = "$KERNEL_COMMIT"
+          git log -1 --format='%H %s'
+
+      - name: Apply UML4T kernel patches (UBD flush fix + vectored I/O)
+        working-directory: ${{ runner.temp }}/ksrc
+        run: |
+          set -euo pipefail
+          for p in "$GITHUB_WORKSPACE"/ci/kernel/patches/*.patch; do
+            git apply --check "$p"
+            git apply "$p"
+            echo "applied $(basename "$p")"
+          done
+          git diff --stat
+
+      - name: Base config + Docker/network symbols
+        working-directory: ${{ runner.temp }}/ksrc
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/out"
+          # Seed from the curated Docker-capable config and let x86_64
+          # olddefconfig drop arm64-only symbols and fill new defaults.
+          cp "$GITHUB_WORKSPACE/ci/kernel/cfg-smp.txt" "$RUNNER_TEMP/out/.config"
+          # Close the remaining gaps for iptables-nft/legacy, nftables, ipset,
+          # ipvs, IPv6 NAT, bridge filtering, overlay networks and tc so a
+          # stock Ubuntu 26.04 Docker install can create networks and publish
+          # ports without "extension not found" errors.
+          scripts/config --file "$RUNNER_TEMP/out/.config" \
+            -e CONFIG_CPUSETS -e CONFIG_BLK_CGROUP \
+            -e CONFIG_BLK_DEV_THROTTLING -e CONFIG_MODULES \
+            -e CONFIG_STATIC_LINK -e CONFIG_UML_NET_VECTOR \
+            -e CONFIG_NET_9P -e CONFIG_9P_FS \
+            -e CONFIG_BRIDGE -e CONFIG_VETH -e CONFIG_OVERLAY_FS \
+            -e CONFIG_DUMMY -e CONFIG_IFB -e CONFIG_TUN \
+            -e CONFIG_MACVLAN -e CONFIG_IPVLAN -e CONFIG_VXLAN \
+            -e CONFIG_NET_ACT_CSUM -e CONFIG_NET_ACT_CT
+
+      - name: olddefconfig + verify Docker symbols
+        working-directory: ${{ runner.temp }}/ksrc
+        run: |
+          set -euo pipefail
+          make ARCH=um SUBARCH=x86_64 O="$RUNNER_TEMP/out" olddefconfig
+          missing=0
+          for s in \
+            CPUSETS BLK_CGROUP BLK_DEV_THROTTLING MODULES SMP \
+            OVERLAY_FS BRIDGE VETH DUMMY MACVLAN IPVLAN VXLAN GENEVE \
+            NF_CONNTRACK NF_NAT NF_TABLES NF_TABLES_INET NF_TABLES_IPV4 \
+            NF_TABLES_IPV6 NF_TABLES_BRIDGE NF_TABLES_NETDEV \
+            NFT_CT NFT_NAT NFT_MASQ NFT_REDIR NFT_REJECT NFT_COMPAT \
+            NETFILTER_XTABLES NETFILTER_XT_MARK NETFILTER_XT_NAT \
+            NETFILTER_XT_MATCH_ADDRTYPE NETFILTER_XT_MATCH_CONNTRACK \
+            NETFILTER_XT_MATCH_STATE NETFILTER_XT_MATCH_MULTIPORT \
+            NETFILTER_XT_MATCH_COMMENT NETFILTER_XT_MATCH_IPRANGE \
+            NETFILTER_XT_MATCH_MAC NETFILTER_XT_MATCH_OWNER \
+            NETFILTER_XT_MATCH_PHYSDEV NETFILTER_XT_MATCH_PKTTYPE \
+            NETFILTER_XT_MATCH_TCPMSS \
+            NETFILTER_XT_TARGET_CHECKSUM NETFILTER_XT_TARGET_LOG \
+            NETFILTER_XT_TARGET_REDIRECT NETFILTER_XT_TARGET_MASQUERADE \
+            NETFILTER_XT_TARGET_TPROXY \
+            IP_NF_IPTABLES IP_NF_FILTER IP_NF_NAT IP_NF_MANGLE IP_NF_RAW \
+            IP_NF_TARGET_MASQUERADE IP_NF_TARGET_REJECT \
+            IP6_NF_IPTABLES IP6_NF_FILTER IP6_NF_NAT \
+            IP6_NF_TARGET_MASQUERADE IP6_NF_TARGET_REJECT \
+            BRIDGE_NF_EBTABLES BRIDGE_NF_EBTABLES_LEGACY \
+            BRIDGE_EBT_BROUTE BRIDGE_EBT_T_FILTER \
+            BRIDGE_EBT_T_NAT BRIDGE_EBT_DNAT BRIDGE_EBT_SNAT \
+            IP_SET IP_SET_HASH_IP IP_SET_HASH_NET NETFILTER_XT_SET \
+            IP_VS IP_VS_NFCT IP_VS_PROTO_TCP IP_VS_PROTO_UDP IP_VS_RR \
+            NETFILTER_XT_MATCH_IPVS NET_SCHED NET_CLS_ACT NET_CLS_U32 NET_CLS_FW \
+            NET_SCH_INGRESS NET_SCH_HTB NET_ACT_GACT NET_ACT_MIRRED; do
+            if ! grep -qE "^CONFIG_${s}=[ym]$" "$RUNNER_TEMP/out/.config"; then
+              echo "::error::required Docker symbol CONFIG_${s} is missing after olddefconfig"
+              missing=1
+            fi
+          done
+          if [ "$missing" -ne 0 ]; then
+            exit 1
+          fi
+          echo "all Docker/netfilter symbols resolved"
+
+      - name: syncconfig
+        working-directory: ${{ runner.temp }}/ksrc
+        run: make ARCH=um SUBARCH=x86_64 O="$RUNNER_TEMP/out" syncconfig
+
+      - name: Build kernel + stub
+        working-directory: ${{ runner.temp }}/ksrc
+        run: |
+          set -euo pipefail
+          make ARCH=um SUBARCH=x86_64 O="$RUNNER_TEMP/out" \
+            -j"$(nproc)" 2>&1 | tee build.log
+          test -f "$RUNNER_TEMP/out/linux"
+
+      - name: Collect kernel artifacts
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/artifacts"
+          cp "$RUNNER_TEMP/out/linux" "$RUNNER_TEMP/artifacts/linux-x86_64"
+          strip "$RUNNER_TEMP/artifacts/linux-x86_64" || true
+          stub=$(find "$RUNNER_TEMP/out" -type f -name stub_exe | head -1)
+          test -n "$stub" || { echo 'stub_exe not found'; exit 1; }
+          cp "$stub" "$RUNNER_TEMP/artifacts/stub_exe"
+          chmod 0755 "$RUNNER_TEMP/artifacts/linux-x86_64" "$RUNNER_TEMP/artifacts/stub_exe"
+          (cd "$RUNNER_TEMP/artifacts" && sha256sum linux-x86_64 stub_exe > SHA256SUMS)
+          cat "$RUNNER_TEMP/artifacts/SHA256SUMS"
+          ls -lh "$RUNNER_TEMP/artifacts"
+
+      - name: Upload kernel artifact
+        uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: uml4t-runtime-kernel-x86_64
+          path: ${{ runner.temp }}/artifacts/*
+          if-no-files-found: error
+
+  publish:
+    needs: kernel
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download kernel artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: uml4t-runtime-kernel-x86_64
+          path: ${{ runner.temp }}/kernel
+
+      - name: Assemble release payload
+        run: |
+          set -euo pipefail
+          cd "$GITHUB_WORKSPACE"
+          mkdir -p dist stage
+          cp "$RUNNER_TEMP/kernel/linux-x86_64" dist/linux-x86_64
+          cp "$RUNNER_TEMP/kernel/stub_exe" dist/stub_exe
+          chmod 0755 dist/linux-x86_64 dist/stub_exe
+
+          echo "downloading gvproxy"
+          curl -fsSL -o dist/gvproxy-linux-amd64 "$GVPROXY_URL"
+          echo "$GVPROXY_SHA  dist/gvproxy-linux-amd64" | sha256sum -c -
+          chmod 0755 dist/gvproxy-linux-amd64
+
+          echo "downloading Ubuntu base mirror"
+          curl -fsSL -o dist/ubuntu-base-26.04.1-base-amd64.tar.gz "$UBUNTU_URL"
+          echo "$UBUNTU_SHA  dist/ubuntu-base-26.04.1-base-amd64.tar.gz" | sha256sum -c -
+
+          echo "building guest support archive"
+          curl -fsSL -o "$RUNNER_TEMP/busybox.deb" "$BUSYBOX_URL"
+          echo "$BUSYBOX_SHA  $RUNNER_TEMP/busybox.deb" | sha256sum -c -
+          curl -fsSL -o "$RUNNER_TEMP/dropbear.deb" "$DROPBEAR_URL"
+          echo "$DROPBEAR_SHA  $RUNNER_TEMP/dropbear.deb" | sha256sum -c -
+          curl -fsSL -o "$RUNNER_TEMP/libtomcrypt1.deb" "$TOMCRYPT_URL"
+          echo "$TOMCRYPT_SHA  $RUNNER_TEMP/libtomcrypt1.deb" | sha256sum -c -
+          curl -fsSL -o "$RUNNER_TEMP/libtommath1.deb" "$TOMMATH_URL"
+          echo "$TOMMATH_SHA  $RUNNER_TEMP/libtommath1.deb" | sha256sum -c -
+
+          for deb in "$RUNNER_TEMP"/*.deb; do
+            dpkg-deb -x "$deb" stage
+          done
+          rm -rf stage/usr/share/doc stage/usr/share/man stage/usr/share/lintian
+          mkdir -p stage/usr/local/bin stage/usr/local/sbin
+          cp stage/usr/bin/busybox stage/usr/local/bin/busybox
+          chmod 0755 stage/usr/local/bin/busybox
+          printf '%s\n' \
+            '#!/bin/sh' \
+            '[ -x /usr/sbin/ip ] && exec /usr/sbin/ip "$@"' \
+            'exec /usr/local/bin/busybox ip "$@"' \
+            > stage/usr/local/sbin/ip
+          printf '%s\n' \
+            '#!/bin/sh' \
+            '[ -x /usr/sbin/udhcpc ] && exec /usr/sbin/udhcpc "$@"' \
+            '[ -x /sbin/udhcpc ] && exec /sbin/udhcpc "$@"' \
+            'exec /usr/local/bin/busybox udhcpc "$@"' \
+            > stage/usr/local/sbin/udhcpc
+          chmod 0755 stage/usr/local/sbin/ip stage/usr/local/sbin/udhcpc
+          ln -sf busybox stage/usr/local/bin/nc
+          ln -sf busybox stage/usr/local/bin/wget
+          ln -sf ../../sbin/dropbear stage/usr/local/sbin/sshd
+          ln -sf ../../bin/dropbearkey stage/usr/local/bin/dropbearkey
+
+          tar -czf dist/guest-support.tar.gz -C stage .
+
+      - name: Fetch pinned systemd packages and build manifest
+        run: |
+          set -euo pipefail
+          cd dist
+          sha256sum \
+            linux-x86_64 stub_exe gvproxy-linux-amd64 \
+            ubuntu-base-26.04.1-base-amd64.tar.gz guest-support.tar.gz > SHA256SUMS
+          printf '%s\n' \
+            'libsystemd0_262.1-1ubuntu1_amd64.deb d7d6224f59da52b0bf3b912cd3afc134d8f52dc4659634ea0cc7c64eb948c841' \
+            'libudev1_262.1-1ubuntu1_amd64.deb 4e9851a3657b6321238e70725f4d3e8f8c17c1608c401d2500b39ed7fe3bdc05' \
+            'libsystemd-shared_262.1-1ubuntu1_amd64.deb 4acc432f767d5b63e483d1d4df4a9423195bc669235f5182e831dd75375cd083' \
+            'systemd_262.1-1ubuntu1_amd64.deb 88fc938515b9217f91d0d3c20530aac88caec0c8dbd76bf8aff5ec2185969032' \
+            'systemd-sysv_262.1-1ubuntu1_amd64.deb 6957f8b7eb97848f7bb76d47eadd6eaf480ee7b46f252020c034681df3332812' \
+            'udev_262.1-1ubuntu1_amd64.deb 61b9dfe0feb595b998814b5aeeebd76cffdbb958e3442d66c5fac6251c8e7d63' |
+          while read -r name sha; do
+            curl -fsSL --retry 3 -o "$name" \
+              "https://archive.ubuntu.com/ubuntu/pool/main/s/systemd/$name"
+            echo "$sha  $name" >> SHA256SUMS
+          done
+          sort -o SHA256SUMS SHA256SUMS
+          sha256sum -c SHA256SUMS
+          cat SHA256SUMS
+          ls -lh
+
+      - name: Publish runtime-assets-x86_64 (not the stable release)
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: runtime-assets-x86_64
+          name: Runtime assets x86_64 (kernel + mirror)
+          body: |
+            Persistent, non-stable storage for the x86_64 Linux UML runtime
+            payload. This is the x86_64 counterpart of `runtime-assets`; the
+            Android/arm64 payload is unchanged.
+
+            Contains the CI-built x86_64 UML kernel (`linux-x86_64`, mainline
+            v7.2-rc4 with the UML4T UBD patches applied), its SKAS stub,
+            gvproxy v0.9.0 for amd64, the Ubuntu 26.04.1 amd64 base mirror,
+            the guest BusyBox + Dropbear support archive, and the pinned
+            Ubuntu 26.04.1 amd64 systemd `.deb` packages. `SHA256SUMS` is the
+            manifest used by the x86_64 `uml4t-x86_64` binary's `setup`.
+
+            The normal stable release contains only the `uml4t` and
+            `uml4t-x86_64` manager binaries and their checksums.
+          files: |
+            dist/linux-x86_64
+            dist/stub_exe
+            dist/gvproxy-linux-amd64
+            dist/ubuntu-base-26.04.1-base-amd64.tar.gz
+            dist/guest-support.tar.gz
+            dist/*.deb
+            dist/SHA256SUMS
+          make_latest: false
+          generate_release_notes: false

@@ -1,15 +1,16 @@
 # Disclaimer — read before running UML4T
 
 UML4T is experimental software. It runs a **real Ubuntu 26.04 guest kernel** as an ordinary
-unprivileged process (User-Mode Linux, downstream `linux-bionic` arm64 port) inside Termux.
-That is an unusual thing to do on Android, and a few things that work on a normal Linux PC
-do not work here.
+unprivileged process (User-Mode Linux). On Termux it uses the downstream `linux-bionic`
+arm64 port; on x86_64 Linux it uses a pinned mainline UML kernel. Both are unusual setups,
+and a few things that work on a normal Linux PC do not work on Android.
 
 ## What this tool does
 
-* Downloads the CI-built UML kernel, `stub_exe`, `gvproxy`, the Ubuntu 26.04.1 LTS arm64
-  base mirror and a small guest-support archive from the persistent **`runtime-assets`**
-  GitHub release. Every file is verified against that release's `SHA256SUMS` manifest.
+* Downloads the CI-built UML kernel, `stub_exe`, `gvproxy`, the Ubuntu 26.04.1 LTS base
+  mirror and a small guest-support archive from the persistent **`runtime-assets`**
+  release (Android/arm64) or **`runtime-assets-x86_64`** (x86_64 Linux). Every file is
+  verified against the matching release's `SHA256SUMS` manifest.
 * Extracts the base once into `~/.uml4t/base/`, then creates **sparse ext4 images** for each
   container (default 2G root, optional second disk).
 * Starts `linux-bionic` as a detached supervisor process with a dedicated PTY, a Unix control
@@ -35,7 +36,7 @@ do not work here.
 | **Memory** | Default guest RAM is 512 MB. Phones/tablets have limited free memory; do not run many guests at once. |
 | **Shutdown** | Always use `poweroff -f` inside the guest. `exit` logs out and returns to the login prompt; it does **not** stop the VM. Closing the app/killing Termux without a clean poweroff can leave an inconsistent ext4 image (journal will usually recover). |
 | **Device identity** | Hostname is taken from Android's `ro.product.model` (e.g. `SM-X230`) via `/system/bin/getprop`; override with `--hostname`. Some devices expose a generic/empty model — then it falls back to `uml`. |
-| **Kernel provenance** | `linux-bionic` is built by `.github/workflows/runtime-assets.yml` from the pinned downstream arm64 UML tree (`Raymer8639/linux-um-arm64`), not mainline `arch/um` (mainline UML is x86-only). It is a separate, non-stable GitHub release from the `uml4t` binary. |
+| **Kernel provenance** | On arm64, `linux-bionic` is built by `.github/workflows/runtime-assets.yml` from the pinned downstream UML tree (`Raymer8639/linux-um-arm64`). On x86_64, `linux-x86_64` is built by `.github/workflows/runtime-assets-x86_64.yml` from pinned mainline v7.2-rc4 `arch/um`. Both payloads live in separate, non-stable GitHub releases from the manager binaries. |
 | **Security** | Guest is untrusted-by-design and runs your code; do not expose it to untrusted networks. Default password is public — change it with `passwd` if you care. |
 
 ## Guest patches

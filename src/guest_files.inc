@@ -208,14 +208,16 @@ done
 static const char* POWEROFF_SCRIPT = R"__UML4T_POFF__(#!/bin/sh
 # UML4T patch 0002: Ubuntu's /sbin/poweroff expects systemd as PID 1.
 # Issue the kernel reboot syscall directly, after flushing the filesystem.
+# The syscall number is substituted at setup time per guest architecture.
 sync
-exec perl -e 'syscall(142, 0xfee1dead, 672274793, 0x4321fedc, 0)'
+exec perl -e 'syscall(@U4T_REBOOT_NR@, 0xfee1dead, 672274793, 0x4321fedc, 0)'
 )__UML4T_POFF__";
 
 static const char* REBOOT_SCRIPT = R"__UML4T_RBT__(#!/bin/sh
 # UML4T patch 0002: reboot the UML guest via the kernel syscall.
+# The syscall number is substituted at setup time per guest architecture.
 sync
-exec perl -e 'syscall(142, 0xfee1dead, 672274793, 0x01234567, 0)'
+exec perl -e 'syscall(@U4T_REBOOT_NR@, 0xfee1dead, 672274793, 0x01234567, 0)'
 )__UML4T_RBT__";
 
 static const char* BASHRC_SCRIPT = R"__UML4T_RC__(# UML4T patch 0003: colored guest shell theme (appended to /root/.bashrc).

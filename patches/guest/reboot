@@ -1,4 +1,5 @@
 #!/bin/sh
 # UML4T patch 0002: reboot the UML guest via the kernel syscall.
+# The syscall number is substituted at setup time per guest architecture.
 sync
-exec perl -e 'syscall(142, 0xfee1dead, 672274793, 0x01234567, 0)'
+exec perl -e 'syscall(@U4T_REBOOT_NR@, 0xfee1dead, 672274793, 0x01234567, 0)'

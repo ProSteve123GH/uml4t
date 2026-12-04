@@ -19,25 +19,36 @@ jobs:
         with:
           version: 0.17.1
 
-      - name: Build release binary
-        run: ./build.sh
+      - name: Build release binaries
+        run: |
+          ./build.sh
+          TARGET=x86_64-linux-musl OUT=build/uml4t-x86_64 ./build.sh
 
       - name: Checksums
         run: |
           cp build/uml4t uml4t
-          sha256sum uml4t > SHA256SUMS
+          cp build/uml4t-x86_64 uml4t-x86_64
+          sha256sum uml4t uml4t-x86_64 > SHA256SUMS
 
       - name: Publish GitHub release
         uses: softprops/action-gh-release@v2
         with:
           body: |
-            UML4T 1.2.0
+            UML4T 1.3.0
 
-            This is the 2.0 CLI work under the 1.x version line.
+            This release adds an x86_64 Linux variant beside the existing
+            Android/arm64 build. Both manager binaries are attached:
 
-            Highlights:
-            - CLI: non-interactive by default, colored v1.1-style help with the
-              ASCII banner, detailed command help, aliases, shell completion,
+            - `uml4t` — aarch64, for Termux / Android (unchanged behavior).
+            - `uml4t-x86_64` — x86_64 Linux, statically linked.
+
+            Runtime payloads are published separately, one release per host
+            architecture: `runtime-assets` (arm64) and `runtime-assets-x86_64`.
+            `SHA256SUMS` covers both manager binaries.
+
+            Highlights carried over from 1.2.0:
+            - Non-interactive CLI by default, colored v1.1-style help with the
+              ASCII banner, detailed help, aliases, shell completion,
               `--json`, `--quiet`, `--verbose`, `--dry-run`, and `--color`.
             - Instance commands: stats, repair, profiles, config, network
               forwards, storage usage/grow, export/import, backup/restore.
@@ -45,14 +56,21 @@ jobs:
               `--init current|systemd`; sizes accept MB/GB and bare GiB/MiB.
             - `run` attaches to the live console; `run --background` detaches.
               Console keys: Ctrl-D detach, Ctrl-] stop, Ctrl-$ SSH details.
-            - Guest: optional systemd with pinned packages, networking and
+            - Optional systemd guests with pinned packages, networking and
               Dropbear/Docker units; silent login respawn; `repair --systemd`.
-            - I/O: native SHA-256 and native tar.gz reader; UBD flush fix and
-              vectored I/O patches applied by the runtime-assets pipeline.
+            - Native SHA-256 and tar.gz reader; UBD flush fix and vectored I/O
+              patches applied by both runtime-assets pipelines.
 
-            Runtime assets (kernel, base, guest support, systemd packages) are
-            published separately under the persistent `runtime-assets` tag.
+            New in 1.3.0:
+            - Per-architecture asset releases; the x86_64 binary downloads only
+              from `runtime-assets-x86_64`.
+            - x86_64 guest reboot/poweroff helpers use __NR_reboot 169; arm64
+              keeps 142.
+            - x86_64 UML kernel built from pinned mainline v7.2-rc4 with the
+              same UBD patches; x86_64 gvproxy, Ubuntu base, BusyBox, Dropbear
+              and systemd packages pinned in the new release.
           files: |
             uml4t
+            uml4t-x86_64
             SHA256SUMS
           generate_release_notes: false
