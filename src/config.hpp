@@ -50,6 +50,10 @@ struct Config {
 
 namespace cfg {
 
+// Normalize human sizes: 512MB -> 512M, 2GB -> 2G, 1kb -> 1K.
+// A bare number gets `fallback_unit` appended (e.g. disk "4" -> "4G").
+std::string canonical_size(const std::string& s, const std::string& fallback_unit = "");
+
 // Load either a legacy flat 1.x config or a versioned INI v2 config.
 // `migrated` is set when a legacy file was parsed.
 Config load(const fs::path& path, bool* migrated = nullptr);

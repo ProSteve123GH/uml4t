@@ -202,7 +202,4 @@ echo
 cd /root 2>/dev/null || cd /
 while :; do
   /sbin/agetty --noclear tty0 xterm-256color
-  echo
-  echo "  session ended - restarting login"
-  sleep 1
 done

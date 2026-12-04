@@ -23,7 +23,7 @@
 using std::string;
 using std::vector;
 
-static const char* UML4T_VERSION = "2.0.0";
+static const char* UML4T_VERSION = "1.2.0";
 
 // ---------------------------------------------------------------------------
 // helpers
@@ -43,11 +43,12 @@ static bool dry_run_skip(const string& action) {
 
 static uint64_t parse_size_bytes(const string& s) {
     if (s.empty()) return 0;
-    string digits = s;
+    string canonical = cfg::canonical_size(s);
+    string digits = canonical;
     uint64_t mult = 1;
-    char last = s.back();
+    char last = canonical.back();
     if (!std::isdigit(static_cast<unsigned char>(last))) {
-        digits = s.substr(0, s.size() - 1);
+        digits = canonical.substr(0, canonical.size() - 1);
         if (last == 'K' || last == 'k') mult = 1024ULL;
         else if (last == 'M' || last == 'm') mult = 1024ULL * 1024;
         else if (last == 'G' || last == 'g') mult = 1024ULL * 1024 * 1024;
@@ -137,10 +138,10 @@ static bool config_set_value(Config& c, const string& key, const string& value,
                              string& err, bool& restart) {
     restart = false;
     if (key == "instance.hostname") c.hostname = sanitize_hostname(value);
-    else if (key == "resources.memory") { c.mem = value; restart = true; }
+    else if (key == "resources.memory") { c.mem = cfg::canonical_size(value, "M"); restart = true; }
     else if (key == "resources.cpus") { c.cpus = std::atoi(value.c_str()); restart = true; }
-    else if (key == "resources.root_disk") { c.disk_size = value; restart = true; }
-    else if (key == "resources.data_disk") { c.data_size = value; restart = true; }
+    else if (key == "resources.root_disk") { c.disk_size = cfg::canonical_size(value, "G"); restart = true; }
+    else if (key == "resources.data_disk") { c.data_size = cfg::canonical_size(value, "G"); restart = true; }
     else if (key == "backend.type") { c.backend = value; restart = true; }
     else if (key == "backend.kernel") { c.kernel = value; restart = true; }
     else if (key == "backend.kernel_args") { c.kernel_args = value; restart = true; }
@@ -347,7 +348,9 @@ static int cmd_config(Store& store, const vector<string>& a) {
 
 static string debugfs_mode(mode_t mode) {
     char buf[32];
-    std::snprintf(buf, sizeof(buf), "010%o", static_cast<unsigned>(mode & 0777));
+    /* debugfs sif wants the full octal mode: 0100755 = regular file, 0755.
+     * "010755" would be a FIFO (010000) and wedge systemd readers. */
+    std::snprintf(buf, sizeof(buf), "0100%o", static_cast<unsigned>(mode & 0777));
     return buf;
 }
 
@@ -378,6 +381,19 @@ static bool debugfs_write_file(const fs::path& img, const string& guest_path,
     return true;
 }
 
+static bool debugfs_symlink(const fs::path& img, const string& link_path,
+                            const string& target, string& err) {
+    CmdResult r = run_capture({"debugfs", "-w", "-R", "rm " + link_path, img.string()});
+    (void)r;  // absent link is fine
+    r = run_capture({"debugfs", "-w", "-R",
+                     "symlink " + link_path + " " + target, img.string()});
+    if (!r.ok()) {
+        err = trim(r.err.empty() ? r.out : r.err);
+        return false;
+    }
+    return true;
+}
+
 static int cmd_repair(Store& store, const vector<string>& a) {
     if (a.size() < 3) throw std::runtime_error("repair needs a container name");
     const string name = a[2];
@@ -385,20 +401,22 @@ static int cmd_repair(Store& store, const vector<string>& a) {
     if (live_instance(store, name))
         throw std::runtime_error(name + " is running; stop it before repair");
 
-    bool do_init = false, do_resolv = false, do_fsck = false, do_all = false;
+    bool do_init = false, do_resolv = false, do_fsck = false, do_systemd = false, do_all = false;
     for (size_t i = 3; i < a.size(); ++i) {
         if (a[i] == "--init") do_init = true;
         else if (a[i] == "--resolv") do_resolv = true;
         else if (a[i] == "--fsck") do_fsck = true;
+        else if (a[i] == "--systemd") do_systemd = true;
         else if (a[i] == "--all") do_all = true;
         else throw std::runtime_error("unknown repair option: " + a[i]);
     }
-    if (!do_init && !do_resolv && !do_fsck && !do_all) do_all = true;
+    if (!do_init && !do_resolv && !do_fsck && !do_systemd && !do_all) do_all = true;
     if (do_all) { do_init = true; do_resolv = true; do_fsck = true; }
 
     if (cli::dry_run) {
         info("[dry-run] would repair " + name + " (init=" + (do_init ? "yes" : "no") +
-             ", resolv=" + (do_resolv ? "yes" : "no") + ", fsck=" + (do_fsck ? "yes" : "no") + ")");
+             ", resolv=" + (do_resolv ? "yes" : "no") + ", fsck=" + (do_fsck ? "yes" : "no") +
+             ", systemd=" + (do_systemd ? "yes" : "no") + ")");
         return 0;
     }
 
@@ -410,6 +428,7 @@ static int cmd_repair(Store& store, const vector<string>& a) {
         else {
             CmdResult r = run_capture({"e2fsck", "-fy", img.string()}, "Checking ext4 filesystem");
             if (r.ok()) ok("ext4 filesystem check complete");
+            else if (r.status == 1) ok("ext4 filesystem repaired");
             else warn("e2fsck reported problems: " + trim(r.err.empty() ? r.out : r.err));
         }
     }
@@ -434,6 +453,36 @@ static int cmd_repair(Store& store, const vector<string>& a) {
             return 1;
         }
         ok("resolv.conf replaced with a regular file");
+    }
+    if (do_systemd) {
+        string err;
+        const char* wants = "/etc/systemd/system/multi-user.target.wants";
+        struct UnitFile { const char* path; const char* body; mode_t mode; };
+        const UnitFile files[] = {
+            {"/usr/local/sbin/u4t-net", NET_SCRIPT, 0755},
+            {"/etc/systemd/system/u4t-net.service", NET_UNIT, 0644},
+            {"/etc/systemd/system/u4t-dropbear.service", DROPBEAR_UNIT, 0644},
+            {"/etc/systemd/system/u4t-docker.service", DOCKER_UNIT, 0644},
+        };
+        for (const auto& f : files) {
+            if (!debugfs_write_file(img, f.path, f.body, f.mode, err)) {
+                fail("cannot repair " + string(f.path) + ": " + err);
+                return 1;
+            }
+        }
+        const string links[][2] = {
+            {string(wants) + "/getty@tty0.service", "/usr/lib/systemd/system/getty@.service"},
+            {string(wants) + "/u4t-net.service", "../u4t-net.service"},
+            {string(wants) + "/u4t-dropbear.service", "../u4t-dropbear.service"},
+            {string(wants) + "/u4t-docker.service", "../u4t-docker.service"},
+        };
+        for (const auto& l : links) {
+            if (!debugfs_symlink(img, l[0], l[1], err)) {
+                fail("cannot repair " + l[0] + ": " + err);
+                return 1;
+            }
+        }
+        ok("systemd units and tty0 getty restored");
     }
     info("start with: uml4t start " + name);
     return 0;
@@ -675,16 +724,20 @@ static bool run_create_wizard(Config& c) {
 
     if (!ask("resources.memory", "memory")) return false;
     if (!ask("resources.cpus", "cpus")) return false;
-    if (!ask("resources.root_disk", "root disk")) return false;
-    if (!ask("resources.data_disk", "data disk (0 = none)")) return false;
+    if (!ask("resources.root_disk", "root disk (e.g. 4G or bare 4 = GiB)")) return false;
+    if (!ask("resources.data_disk", "data disk (0 = none; bare number = GiB)")) return false;
+    std::printf("\n  init: 1 = current UML4T /init, 2 = systemd (/sbin/init)\n");
+    string init_choice = prompt_value("init (1/2, default 1)", "1");
+    c.init = (init_choice == "2") ? "/sbin/init" : "/init";
     if (!ask("instance.hostname", "hostname")) return false;
     if (!ask("network.enabled", "network (1/0)")) return false;
     if (c.network && !ask("network.ssh_port", "ssh port (0 = auto)")) return false;
     if (!ask("backend.fast_io", "fast I/O (1/0)")) return false;
 
     std::printf("\nSummary:\n");
-    std::printf("  memory %s · cpus %d · disk %s · network %s · ssh %d\n",
-                c.mem.c_str(), c.cpus, c.disk_size.c_str(), c.network ? "on" : "off", c.ssh_port);
+    std::printf("  memory %s · cpus %d · disk %s · network %s · ssh %d · init %s\n",
+                c.mem.c_str(), c.cpus, c.disk_size.c_str(), c.network ? "on" : "off",
+                c.ssh_port, c.init.c_str());
     string confirm = prompt_value("create now? (y/N)", "n");
     if (confirm != "y" && confirm != "Y" && confirm != "yes") {
         info("create cancelled");
@@ -713,10 +766,16 @@ static Config parse_create(const vector<string>& a) {
             if (i + 1 >= a.size()) throw std::runtime_error(string("missing value for ") + what);
             return a[++i];
         };
-        if (x == "-m" || x == "--mem") c.mem = need("--mem");
+        if (x == "-m" || x == "--mem") c.mem = cfg::canonical_size(need("--mem"), "M");
         else if (x == "-c" || x == "--cpus") c.cpus = std::atoi(need("--cpus").c_str());
-        else if (x == "-s" || x == "--disk") c.disk_size = need("--disk");
-        else if (x == "-d" || x == "--data") c.data_size = need("--data");
+        else if (x == "-s" || x == "--disk") c.disk_size = cfg::canonical_size(need("--disk"), "G");
+        else if (x == "-d" || x == "--data") c.data_size = cfg::canonical_size(need("--data"), "G");
+        else if (x == "--init") {
+            string v = need("--init");
+            if (v == "systemd" || v == "/sbin/init") c.init = "/sbin/init";
+            else if (v == "current" || v == "/init") c.init = "/init";
+            else throw std::runtime_error("--init must be 'current' or 'systemd'");
+        }
         else if (x == "-H" || x == "--hostname") c.hostname = need("--hostname");
         else if (x == "-p" || x == "--ssh-port") c.ssh_port = std::atoi(need("--ssh-port").c_str());
         else if (x == "--no-network") c.network = false;
@@ -1007,12 +1066,24 @@ static int cmd_info(Store& store, const vector<string>& a) {
 
 static int cmd_run(Store& store, const vector<string>& a) {
     if (a.size() < 3) throw std::runtime_error("run needs a container name");
+    bool background = false;
+    for (size_t i = 3; i < a.size(); ++i) {
+        if (a[i] == "--background") background = true;
+        else throw std::runtime_error("unknown run option: " + a[i]);
+    }
     Config c = store.load(a[2]);
     if (live_instance(store, c.name))
         throw std::runtime_error(c.name + " is already running (use: uml4t console " + c.name + ")");
-    if (dry_run_skip("boot " + c.name + " in the foreground")) return 0;
+    if (dry_run_skip("boot " + c.name + (background ? " in the background" : " in the foreground"))) return 0;
     ensure_setup(store);
-    banner("run · " + c.name + " · attached (Ctrl-] detaches)");
+    if (background) {
+        banner("run · " + c.name + " · background");
+        int rc = start_detached(store, c);
+        if (rc != 0) return rc;
+        info("attach with: uml4t console " + c.name);
+        return 0;
+    }
+    banner("run · " + c.name + " · attached (Ctrl-D detach · Ctrl-] stop · Ctrl-$ SSH)");
     int rc = start_detached(store, c, true);
     if (rc != 0) return rc;
     rc = attach_console(store, c);
@@ -1411,7 +1482,7 @@ static int cmd_storage(Store& store, const vector<string>& a) {
     if (sub == "grow") {
         if (a.size() < 4) throw std::runtime_error("storage grow needs a name and a size");
         Config c = store.load(a[2]);
-        const string size = a[3];
+        const string size = cfg::canonical_size(a[3], "G");
         bool data = false;
         for (size_t i = 4; i < a.size(); ++i) {
             if (a[i] == "--data") data = true;
@@ -1450,45 +1521,6 @@ static int cmd_storage(Store& store, const vector<string>& a) {
 // ---------------------------------------------------------------------------
 // entry point
 // ---------------------------------------------------------------------------
-static int cmd_ui(Store& store, const vector<string>& a) {
-    (void)a;
-    if (!isatty(STDIN_FILENO)) { usage(); return 0; }
-    for (;;) {
-        std::printf("\033[2J\033[H");
-        std::printf("UML4T · dashboard\n\n");
-        vector<Config> all = store.list();
-        for (size_t i = 0; i < all.size(); ++i) {
-            string state = live_instance(store, all[i].name) ? "running" : "stopped";
-            std::printf("  %2zu. %-20s %-8s %s\n", i + 1, all[i].name.c_str(),
-                        state.c_str(), all[i].mem.c_str());
-        }
-        if (all.empty()) info("no containers yet");
-        std::printf("\n  s <name>  start\n  x <name>  stop\n  c <name>  console\n");
-        std::printf("  l <name>  logs\n  i <name>  info\n  q          quit\n");
-        std::printf("\nchoice> ");
-        std::fflush(stdout);
-        string line;
-        if (!std::getline(std::cin, line)) return 0;
-        line = trim(line);
-        if (line == "q" || line == "Q") return 0;
-        vector<string> parts = split(line, ' ');
-        if (parts.size() < 2) { fail("use: <action> <name>"); continue; }
-        string op = parts[0], name = parts[1];
-        if (!store.exists(name)) { fail("no such container: " + name); continue; }
-        vector<string> av = {"uml4t", op, name};
-        if (op == "s") cmd_start(store, av);
-        else if (op == "x") cmd_stop(store, av);
-        else if (op == "c") cmd_console(store, av);
-        else if (op == "l") cmd_logs(store, av);
-        else if (op == "i") cmd_info(store, av);
-        else fail("unknown action: " + op);
-        std::printf("\npress Enter to continue...");
-        std::fflush(stdout);
-        string dummy;
-        std::getline(std::cin, dummy);
-    }
-}
-
 int main(int argc, char** argv) {
     vector<string> args;
     for (int i = 0; i < argc; ++i) args.push_back(argv[i]);
@@ -1519,11 +1551,6 @@ int main(int argc, char** argv) {
     }
 
     if (a.size() < 2) {
-        if (isatty(STDIN_FILENO)) {
-            Store store;
-            vector<string> av = {"uml4t", "ui"};
-            return cmd_ui(store, av);
-        }
         usage();
         return 0;
     }
@@ -1588,7 +1615,6 @@ int main(int argc, char** argv) {
         if (canonical == "export" || canonical == "import" ||
             canonical == "backup" || canonical == "restore") return cmd_archive(store, a);
         if (starts_with(canonical, "storage-")) return cmd_storage(store, a);
-        if (canonical == "ui") return cmd_ui(store, a);
         if (canonical == "rm") return cmd_rm(store, a);
         if (starts_with(canonical, "config-")) return cmd_config(store, a);
         if (starts_with(canonical, "network-")) return cmd_network(store, a);

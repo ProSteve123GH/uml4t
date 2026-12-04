@@ -1,5 +1,7 @@
 # UML4T
 
+**Current release: 1.2.0** (the 2.0 CLI work under the 1.x version line).
+
 **A single, static C++ binary that manages Ubuntu 26.04 User-Mode Linux containers on
 Termux / Android.**
 
@@ -35,8 +37,14 @@ network with NAT/DHCP, and a built-in Dropbear SSH server. No root, no proot, no
 - 🐳 **Docker inside the guest**: the CI kernel is built with the required cgroup v2,
   overlayfs, veth/bridge and netfilter symbols. `dockerd` starts automatically on the first
   `docker` command; no systemd needed.
-- 🎨 **Beautified CLI/TUI**: colors, box-drawing glyphs, arrows, badges and spinners;
-  `--no-color` for dumb terminals.
+- 🎨 **Beautified CLI**: colored v1.1-style help with the ASCII banner, detailed
+  command help, aliases, shell completion, and global `--json`, `--quiet`, `--verbose`,
+  `--dry-run`, `--color`, `--no-color`, `--ascii`. No interactive dashboard by default.
+- 🧰 **Extended commands**: `stats`, `repair`, `profile`, `config`, `network`,
+  `storage usage/grow`, `export/import`, `backup/restore`.
+- 🖥️ **Optional init choice**: `create --init current|systemd`. systemd guests get pinned
+  Ubuntu packages plus UML4T networking/Dropbear/Docker units; the default remains the
+  custom `/init`.
 - 📺 **Live boot log streaming** on `run` until the login prompt appears.
 - 🔁 **Podroid-style login**: `exit` logs out and getty respawns a fresh `login:`.
   `poweroff -f` is the clean VM shutdown.
@@ -71,8 +79,9 @@ for `uml4t ssh`.
 
 The stable release contains only `uml4t` and `SHA256SUMS`. The runtime payload lives in a
 separate **`runtime-assets`** release: `linux-bionic`, `stub_exe`, `gvproxy-linux-arm64`,
-the Ubuntu base mirror and `guest-support.tar.gz` (BusyBox + Dropbear). `SHA256SUMS` in
-that release is the manifest used by `setup`.
+the Ubuntu base mirror, `guest-support.tar.gz` (BusyBox + Dropbear), and the pinned Ubuntu
+26.04.1 systemd `.deb` packages used by `create --init systemd`. `SHA256SUMS` in that
+release is the manifest used by `setup`.
 
 `setup` stores everything under `~/.uml4t`:
 
@@ -105,7 +114,7 @@ Use `poweroff -f` to actually stop the VM.
 
 ```sh
 uml4t start ubuntu          # boots in background, streams boot log, then detaches
-uml4t console ubuntu        # attach; Ctrl-] detaches without stopping the guest
+uml4t console ubuntu        # attach; Ctrl-D detaches without stopping the guest
 uml4t ssh ubuntu            # host loopback -> guest :22 (root / root)
 uml4t exec ubuntu 'uname -a; cat /etc/os-release'
 uml4t logs ubuntu           # tail console.log
@@ -168,10 +177,11 @@ docker run --rm hello-world
 docker run -it --rm ubuntu:24.04 bash
 ```
 
-There is no systemd in the guest. `/init` installs a `docker` wrapper that starts `dockerd`
-on the first `docker` command and waits for `/var/run/docker.sock`, so no manual daemon
-start is required — even when Docker is installed after the guest has booted. If Docker is
-not installed yet, `docker` prints the `apt install` hint instead of failing.
+With the default `current` init there is no systemd; `/init` installs a `docker` wrapper
+that starts `dockerd` on the first `docker` command and waits for `/var/run/docker.sock`.
+If Docker is not installed yet, `docker` prints the `apt install` hint instead of failing.
+With `create --init systemd` the guest boots `/sbin/init` instead; UML4T installs a Docker
+unit alongside the Dropbear and networking units.
 
 Docker is happiest with more RAM; create guests with `--mem 1G` or more for containers.
 This is a development sandbox, not a hardened OCI host. The host Termux environment still
@@ -204,11 +214,11 @@ uml4t rm qa                 # stop + delete everything
 | `uml4t create <name> [flags]` | Create a container with sparse ext4 images. |
 | `uml4t ls` | Table of containers with state badges. |
 | `uml4t info <name>` | Detailed config, network/SSH ports and runtime paths. |
-| `uml4t run <name>` | Boot in foreground, stream boot log, attach console. `Ctrl-]` powers off. |
+| `uml4t run <name> [--background]` | Boot and attach to the live console; `--background` detaches. |
 | `uml4t start <name>` | Boot detached, stream boot log, return to shell. |
 | `uml4t stop <name>` | Clean shutdown (`sync; poweroff -f`). |
 | `uml4t restart <name>` | Stop then start. |
-| `uml4t console <name>` | Attach to a running guest (`Ctrl-]` detaches). |
+| `uml4t console <name>` | Attach: Ctrl-D detaches, Ctrl-] stops, Ctrl-$ shows SSH address/port. |
 | `uml4t ssh <name> [cmd...]` | SSH into the guest through the host loopback forward. |
 | `uml4t exec <name> <cmd...>` | Run a command through the guest console. |
 | `uml4t logs <name>` | Follow `console.log`. |
@@ -227,7 +237,6 @@ uml4t rm qa                 # stop + delete everything
 | `uml4t profile <list/show/save/apply/delete>` | Built-in and saved presets. |
 | `uml4t network <inspect/dns/forward add|list|rm> <name>` | Networking and port forwards. |
 | `uml4t completion bash\|zsh\|fish` | Print a shell completion script. |
-| `uml4t ui` | Interactive menu-driven dashboard (bare `uml4t` opens it on a TTY). |
 | `uml4t version` | Version and provenance. |
 
 ### `create` flags
@@ -290,10 +299,27 @@ cd uml4t
 artifact, checksums it, and runs a CLI smoke test with an x86_64 build. Tagged releases
 publish only `uml4t` + `SHA256SUMS`.
 
-`.github/workflows/runtime-assets.yml` is separate: it cross-builds the arm64 UML kernel
-with NDK r29, mirrors the Ubuntu base and gvproxy, builds the BusyBox + Dropbear support
-archive, and publishes everything to the persistent **`runtime-assets`** release. It is
-not the stable release and is not marked "latest".
+`.github/workflows/runtime-assets.yml` is separate: it applies the pinned UBD kernel
+patches (`ci/kernel/patches/`), cross-builds the arm64 UML kernel with NDK r29, mirrors the
+Ubuntu base and gvproxy, builds the BusyBox + Dropbear support archive, fetches the pinned
+systemd packages, and publishes everything to the persistent **`runtime-assets`** release.
+It is not the stable release and is not marked "latest".
+
+## Changelog
+
+### 1.2.0
+- CLI: non-interactive by default; colored v1.1-style help with the ASCII banner;
+  detailed help, aliases, completion, JSON/quiet/verbose/dry-run/color flags.
+- New instance commands: `stats`, `repair`, `profiles`, `config`, `network`,
+  `storage usage/grow`, `export/import`, `backup/restore`.
+- `create`: `--fast-io`, `--io-cache`, `--profile`, `--init current|systemd`, MB/GB
+  sizes (bare numbers default to GiB/MiB), wizard and `--wizard`/`--no-wizard`.
+- `run`: attaches to the live console; `--background` detaches. Console keys:
+  Ctrl-D detach, Ctrl-] stop, Ctrl-$ show host SSH address and port.
+- Guest: optional systemd with pinned packages and units; silent login respawn;
+  `repair --systemd` for existing images.
+- I/O: native SHA-256 and tar.gz reader; UBD flush fix and vectored I/O patches.
+- Version numbering: this is the 2.0 CLI work released as 1.2.0.
 
 ### Layout
 
@@ -309,6 +335,7 @@ src/
   guest_files.inc      GENERATED from patches/guest/ — do not edit
 patches/guest/         init (network + Dropbear + fast-io), poweroff, reboot, bashrc
 ci/kernel/             pinned UML config + build helpers
+ci/kernel/patches/     UBD flush fix + vectored I/O patches for the pinned kernel
 tools/embed-patches.sh generates src/guest_files.inc
 tools/miniz_tinfl.{c,h} public-domain inflate (vendored), linked statically
 .github/workflows/     build, stable release and runtime-assets pipelines

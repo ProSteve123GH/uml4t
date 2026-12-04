@@ -153,16 +153,38 @@ bool atomic_write(const fs::path& path, const std::string& data, std::string* er
 
 }  // namespace
 
+std::string canonical_size(const std::string& s, const std::string& fallback_unit) {
+    std::string out = s;
+    if (out.size() >= 2) {
+        char unit = static_cast<char>(std::toupper(static_cast<unsigned char>(out[out.size() - 2])));
+        char b = static_cast<char>(std::toupper(static_cast<unsigned char>(out.back())));
+        if (b == 'B' && (unit == 'K' || unit == 'M' || unit == 'G' || unit == 'T'))
+            out.pop_back();  // KB/MB/GB/TB -> K/M/G/T
+    }
+    if (!out.empty()) {
+        char last = static_cast<char>(std::toupper(static_cast<unsigned char>(out.back())));
+        if (last == 'K' || last == 'M' || last == 'G' || last == 'T')
+            out.back() = last;
+        else if (!fallback_unit.empty() && out != "0") {
+            bool digits = true;
+            for (char ch : out)
+                if (ch < '0' || ch > '9') { digits = false; break; }
+            if (digits) out += fallback_unit;
+        }
+    }
+    return out;
+}
+
 bool valid_size(const std::string& s) {
     if (s.empty()) return false;
-    size_t digits = s.size();
-    char last = s.back();
-    if (last == 'K' || last == 'k' || last == 'M' || last == 'm' ||
-        last == 'G' || last == 'g' || last == 'T' || last == 't')
-        digits = s.size() - 1;
+    const std::string canonical = canonical_size(s);
+    size_t digits = canonical.size();
+    char last = canonical.back();
+    if (last == 'K' || last == 'M' || last == 'G' || last == 'T')
+        digits = canonical.size() - 1;
     if (digits == 0) return false;
     for (size_t i = 0; i < digits; ++i)
-        if (s[i] < '0' || s[i] > '9') return false;
+        if (canonical[i] < '0' || canonical[i] > '9') return false;
     return true;
 }
 

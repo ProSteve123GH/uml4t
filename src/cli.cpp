@@ -1,4 +1,5 @@
 #include "cli.hpp"
+#include "util.hpp"
 
 #include <algorithm>
 #include <cstdio>
@@ -57,10 +58,6 @@ std::string help_for(const std::string& c) {
     if (c == "completion") return
         "Usage: uml4t completion bash|zsh|fish\n"
         "Print a shell completion script to stdout.\n";
-    if (c == "ui") return
-        "Usage: uml4t ui\n"
-        "Open the interactive menu-driven dashboard.\n"
-        "Running `uml4t` with no arguments also opens it on a terminal.\n";
     if (c == "version") return
         "Usage: uml4t version\n"
         "Print the manager version and runtime summary.\n";
@@ -71,6 +68,7 @@ std::string help_for(const std::string& c) {
         "  -c, --cpus <n>         guest CPUs, 1-64 (default 1)\n"
         "  -s, --disk <size>      root ext4 image size (default 2G)\n"
         "  -d, --data <size>      optional second ext4 image at /data\n"
+        "      --init <mode>      'current' (UML4T /init) or 'systemd' (/sbin/init)\n"
         "  -H, --hostname <name>  guest hostname (default: device model)\n"
         "  -p, --ssh-port <port>  host loopback port for guest SSH\n"
         "      --no-network      boot without gvproxy networking\n"
@@ -90,8 +88,9 @@ std::string help_for(const std::string& c) {
         "Usage: uml4t instance stats <name>\n"
         "Show runtime state, host RSS, disk usage and SSH port. Use --json for automation.\n";
     if (c == "run") return
-        "Usage: uml4t instance run <name>\n"
-        "Boot in the foreground and stream the console until the login prompt.\n";
+        "Usage: uml4t instance run <name> [--background]\n"
+        "Boot and attach: Ctrl-D detaches, Ctrl-] stops, Ctrl-$ shows SSH.\n"
+        "With --background, boot detached and return; attach with `uml4t console <name>`.\n";
     if (c == "start") return
         "Usage: uml4t instance start <name>\n"
         "Boot detached. Attach with `console`, `ssh` or watch `logs -f`.\n";
@@ -103,7 +102,7 @@ std::string help_for(const std::string& c) {
         "Stop, then start a container.\n";
     if (c == "console") return
         "Usage: uml4t instance console <name>\n"
-        "Attach to the guest console. Ctrl-] detaches without stopping the guest.\n";
+        "Attach: Ctrl-D detaches, Ctrl-] stops the guest, Ctrl-$ shows SSH details.\n";
     if (c == "ssh") return
         "Usage: uml4t instance ssh <name> [cmd...]\n"
         "Open an SSH session through the manager-created host loopback port.\n";
@@ -120,11 +119,12 @@ std::string help_for(const std::string& c) {
         "Usage: uml4t instance reset <name> [--keep-data] [--force]\n"
         "Rebuild rootfs (and by default data) from the base rootfs.\n";
     if (c == "repair") return
-        "Usage: uml4t instance repair <name> [--init] [--resolv] [--fsck] [--all]\n"
+        "Usage: uml4t instance repair <name> [--init] [--resolv] [--fsck] [--systemd] [--all]\n"
         "Repair an existing ext4 image in place. Default is --all.\n"
         "  --init     restore /init and guest helper scripts\n"
         "  --resolv   replace a dangling /etc/resolv.conf symlink\n"
-        "  --fsck     run e2fsck -fy on the root disk\n";
+        "  --fsck     run e2fsck -fy on the root disk\n"
+        "  --systemd  restore systemd units and the tty0 getty enablement\n";
     if (c == "rm") return
         "Usage: uml4t instance rm <name> [--force]\n"
         "Stop and delete a container, its disks and runtime state.\n";
@@ -208,7 +208,6 @@ const std::vector<Command>& commands() {
         {"doctor",   "system",   "",            "check store and runtime health"},
         {"version",  "system",   "-v -V",       "print version"},
         {"completion","system",  "",            "generate shell completion"},
-        {"ui",       "system",   "dashboard",   "menu-driven dashboard"},
         {"__complete","system",  "",            "internal completion helper"},
         {"create",   "instance", "new",         "create a container"},
         {"list",     "instance", "ls ps",       "list containers"},
@@ -382,31 +381,84 @@ void print_usage() {
    \ \_______\ \__\    \ \__\ \_______\    \ \__\   \ \__\
     \|_______|\|__|     \|__|\|_______|     \|__|    \|__|
 )ART";
-    std::printf("%s", logo);
-    std::printf("static User-Mode Linux manager for Termux\n\n");
-    std::printf("Usage:\n  uml4t [global flags] <command> [args]\n\n");
-    std::printf("Commands:\n");
-    for (const auto& c : commands()) {
-        if (c.canonical.rfind("__", 0) == 0) continue;
-        if (c.group == "config" || c.group == "profile" || c.group == "network" ||
-            c.group == "storage" || c.group == "backend") continue;
-        std::printf("  %-34s %s\n", c.canonical.c_str(), c.summary.c_str());
-    }
-    std::printf("\nGroups:\n");
-    std::printf("  %-34s %s\n", "instance", "container lifecycle (aliases work directly)");
-    std::printf("  %-34s %s\n", "system", "setup, doctor, version");
-    std::printf("  %-34s %s\n", "config|profile|network|storage|backend", "settings, presets, forwards, disks");
-    std::printf("\nGlobal flags:\n");
-    std::printf("  %-34s %s\n", "--help", "show this help");
-    std::printf("  %-34s %s\n", "--version", "print version");
-    std::printf("  %-34s %s\n", "--verbose", "verbose output");
-    std::printf("  %-34s %s\n", "--json", "machine-readable output");
-    std::printf("  %-34s %s\n", "--quiet", "minimal output");
-    std::printf("  %-34s %s\n", "--dry-run", "show actions without changing anything");
-    std::printf("  %-34s %s\n", "--no-color", "disable ANSI colors");
-    std::printf("  %-34s %s\n", "--ascii", "ASCII-only glyphs");
-    std::printf("\nStore: ~/.uml4t (override with UML4T_HOME)\n");
-    std::printf("Help:  uml4t help <command>\n");
+    std::printf("%s\n", accent(logo).c_str());
+    banner("static manager · setup · run · multi-container");
+
+    std::printf(" %s\n", bold("USAGE").c_str());
+    std::printf("   uml4t [global flags] <command> [args]\n\n");
+
+    std::printf(" %s\n", bold("SETUP").c_str());
+    std::printf("   %-42s %s\n", "setup [--force]", "fetch kernel, gvproxy, Ubuntu base + guest support");
+    std::printf("   %-42s %s\n", "doctor", "check host tools, asset checksums and patches");
+    std::printf("   %-42s %s\n\n", "version", "print version and provenance");
+
+    std::printf(" %s\n", bold("CONTAINERS").c_str());
+    std::printf("   %-42s %s\n", "create <name> [options]", "make a new persistent container");
+    std::printf("   %-42s %s\n", "ls | list | ps", "list containers and their state");
+    std::printf("   %-42s %s\n", "info <name>", "configuration, disk usage and paths");
+    std::printf("   %-42s %s\n", "stats <name>", "runtime stats, RSS and disks (--json)");
+    std::printf("   %-42s %s\n", "rename <old> <new>", "rename a container");
+    std::printf("   %-42s %s\n", "reset <name> [--keep-data]", "rebuild rootfs (and data) from base");
+    std::printf("   %-42s %s\n", "repair <name> [--init] [--resolv]", "repair guest init, resolv.conf or ext4");
+    std::printf("   %-42s %s\n\n", "rm <name> [--force]", "delete a container and its disks");
+
+    std::printf(" %s\n", bold("RUNNING").c_str());
+    std::printf("   %-42s %s\n", "run <name> [--background]", "boot and attach, or detach with --background");
+    std::printf("   %-42s %s\n", "start <name>", "boot detached, stream the kernel log");
+    std::printf("   %-42s %s\n", "stop <name> | --all", "graceful guest poweroff");
+    std::printf("   %-42s %s\n", "restart <name>", "stop then start");
+    std::printf("   %-42s %s\n", "console <name>", "attach to a running guest");
+    std::printf("   %-42s %s\n", "ssh <name> [cmd...]", "SSH into the guest (root / root)");
+    std::printf("   %-42s %s\n", "exec <name> <cmd...>", "run a command through the console");
+    std::printf("   %-42s %s\n\n", "logs <name> [-f] [-n N]", "show the console/kernel log");
+
+    std::printf(" %s\n", bold("EXTENDED").c_str());
+    std::printf("   %-42s %s\n", "export <name> [file]", "archive config + ext4 disks as tar.gz");
+    std::printf("   %-42s %s\n", "import <file> [--name x] [--force]", "restore an instance from an archive");
+    std::printf("   %-42s %s\n", "backup <name>", "timestamped copy under ~/.uml4t/backups");
+    std::printf("   %-42s %s\n", "restore <file> [--name x]", "restore from a backup archive");
+    std::printf("   %-42s %s\n", "storage usage [name]", "store, base and per-instance disk usage");
+    std::printf("   %-42s %s\n", "storage grow <name> <size>", "grow a stopped ext4 disk (--data for /data)");
+    std::printf("   %-42s %s\n", "config <show|get|set|reset|...>", "read or change instance settings");
+    std::printf("   %-42s %s\n", "profile <list|show|save|apply|delete>", "built-in and saved presets");
+    std::printf("   %-42s %s\n", "network <inspect|dns|forward ...>", "guest networking and host forwards");
+    std::printf("   %-42s %s\n\n", "completion bash|zsh|fish", "print a shell completion script");
+
+    std::printf(" %s\n", bold("CREATE OPTIONS").c_str());
+    std::printf("   %-42s %s\n", "-m, --mem 512M", "guest RAM (default 512M)");
+    std::printf("   %-42s %s\n", "-c, --cpus 1", "guest CPUs (1-64, default 1)");
+    std::printf("   %-42s %s\n", "-s, --disk 2G", "root ext4 image size (default 2G)");
+    std::printf("   %-42s %s\n", "-d, --data 0", "optional second ext4 mounted at /data");
+    std::printf("   %-42s %s\n", "-H, --hostname <name>", "guest hostname (default: device model)");
+    std::printf("   %-42s %s\n", "-p, --ssh-port <port>", "host loopback port forwarded to guest :22");
+    std::printf("   %-42s %s\n", "--no-network", "boot without vec0/gvproxy networking");
+    std::printf("   %-42s %s\n", "--init <current|systemd>", "guest init implementation (default: current)");
+    std::printf("   %-42s %s\n", "--fast-io", "opt-in noatime + apt cache in tmpfs");
+    std::printf("   %-42s %s\n", "--io-cache <mb>", "host block cache hint (8-4096, default 128)");
+    std::printf("   %-42s %s\n", "--profile <name>", "start from a built-in or saved profile");
+    std::printf("   %-42s %s\n\n", "--wizard | --no-wizard", "force or skip the interactive create wizard");
+
+    std::printf(" %s\n", bold("GLOBAL OPTIONS").c_str());
+    std::printf("   %-42s %s\n", "-h, --help", "this help (or `help <command>`)");
+    std::printf("   %-42s %s\n", "-v, --version", "print version");
+    std::printf("   %-42s %s\n", "--json", "machine-readable output");
+    std::printf("   %-42s %s\n", "--quiet", "minimal output");
+    std::printf("   %-42s %s\n", "--verbose", "verbose output");
+    std::printf("   %-42s %s\n", "--dry-run", "show actions without changing anything");
+    std::printf("   %-42s %s\n", "--color", "force ANSI colors");
+    std::printf("   %-42s %s\n", "--no-color", "disable ANSI colors");
+    std::printf("   %-42s %s\n\n", "--ascii", "ASCII-only glyphs");
+
+    std::printf(" %s\n", bold("GUEST LOGIN / KEYS").c_str());
+    std::printf("   login:           %s   (change with 'passwd')\n", accent("root / root").c_str());
+    std::printf("   log out:         %s returns to the login prompt\n", accent("exit").c_str());
+    std::printf("   shut down:       %s\n", accent("poweroff -f").c_str());
+    std::printf("   detach console:  %s (guest keeps running)\n", accent("Ctrl-D").c_str());
+    std::printf("   stop guest:      %s from the console\n", accent("Ctrl-]").c_str());
+    std::printf("   ssh details:     %s from the console\n\n", accent("Ctrl-$").c_str());
+
+    std::printf(" %s\n", dim("store: ~/.uml4t   override with UML4T_HOME=/path").c_str());
+    std::printf(" %s\n", dim("kernel: downstream arm64 UML port, see DISCLAIMER.md").c_str());
 }
 
 void print_help(const std::string& canonical) {

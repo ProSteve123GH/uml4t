@@ -202,9 +202,6 @@ echo
 cd /root 2>/dev/null || cd /
 while :; do
   /sbin/agetty --noclear tty0 xterm-256color
-  echo
-  echo "  session ended - restarting login"
-  sleep 1
 done
 )__UML4T_INIT__";
 
@@ -229,4 +226,93 @@ alias ls='ls --color=auto'
 alias grep='grep --color=auto'
 alias ll='ls -lah'
 )__UML4T_RC__";
+
+static const char* NET_SCRIPT = R"__U4T_NET__(#!/bin/sh
+# Bring up the UML vec0 interface with the same static lease as /init.
+[ -e /sys/class/net/vec0 ] || exit 0
+ip link set vec0 up 2>/dev/null
+mkdir -p /run
+cat >/run/udhcpc.script <<'EOF'
+#!/bin/sh
+case "$1" in
+  deconfig) ip -4 addr flush dev "$interface" 2>/dev/null ;;
+  bound|renew)
+    ip -4 addr flush dev "$interface" 2>/dev/null
+    ip -4 addr add "$ip/24" dev "$interface" 2>/dev/null
+    [ -n "$router" ] && ip route replace default via "$router" dev "$interface" 2>/dev/null
+    ;;
+esac
+exit 0
+EOF
+chmod +x /run/udhcpc.script
+if command -v udhcpc >/dev/null 2>&1; then
+  udhcpc -i vec0 -q -n -t 4 -T 1 -s /run/udhcpc.script >/run/udhcpc.log 2>&1 || true
+fi
+if ! ip -4 addr show dev vec0 2>/dev/null | grep -q 'inet 192\.168\.127\.2/'; then
+  ip -4 addr flush dev vec0 2>/dev/null
+  ip -4 addr add 192.168.127.2/24 dev vec0 2>/dev/null
+  ip route replace default via 192.168.127.1 dev vec0 2>/dev/null
+fi
+
+# Base ships resolv.conf as a symlink into /run/systemd/resolve, which is
+# absent here. Write the host resolvers passed on the kernel command line.
+DNS=$(sed -n 's/.*uml4t\.dns=\([^ ]*\).*/\1/p' /proc/cmdline)
+rm -f /etc/resolv.conf 2>/dev/null
+: > /etc/resolv.conf
+if [ -n "$DNS" ]; then
+  for ns in $(echo "$DNS" | tr ',' ' '); do
+    [ -n "$ns" ] && echo "nameserver $ns" >> /etc/resolv.conf
+  done
+else
+  printf 'nameserver 8.8.8.8\nnameserver 8.8.4.4\n' >> /etc/resolv.conf
+fi
+echo "options timeout:1 attempts:2" >> /etc/resolv.conf
+exit 0
+)__U4T_NET__";
+
+static const char* NET_UNIT = R"__U4T_NU__([Unit]
+Description=UML4T guest networking (vec0 over BESS)
+After=network-pre.target
+Before=network-online.target
+
+[Service]
+Type=oneshot
+Environment=PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+ExecStart=/usr/local/sbin/u4t-net
+RemainAfterExit=yes
+
+[Install]
+WantedBy=multi-user.target
+)__U4T_NU__";
+
+static const char* DROPBEAR_UNIT = R"__U4T_DB__([Unit]
+Description=UML4T Dropbear SSH server
+After=network-online.target u4t-net.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStartPre=/bin/mkdir -p /etc/dropbear
+ExecStartPre=/bin/sh -c '[ -s /etc/dropbear/dropbear_ed25519_host_key ] || /usr/bin/dropbearkey -t ed25519 -f /etc/dropbear/dropbear_ed25519_host_key >/dev/null 2>&1'
+ExecStart=/usr/sbin/dropbear -F -p 22
+Restart=always
+RestartSec=1
+
+[Install]
+WantedBy=multi-user.target
+)__U4T_DB__";
+
+static const char* DOCKER_UNIT = R"__U4T_DK__([Unit]
+Description=UML4T Docker daemon (installed inside the guest)
+After=network-online.target
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/dockerd
+Restart=on-failure
+RestartSec=2
+
+[Install]
+WantedBy=multi-user.target
+)__U4T_DK__";
 

@@ -179,7 +179,6 @@ private:
     void client_event(Client& c, short revents);
     void handle_handshake(Client& c);
     void handle_command(Client& c, const string& line);
-    void send_log_tail(int fd);
     void broadcast(const string& data);
     void apply_winsize();
 };
@@ -455,21 +454,6 @@ void Supervisor::reap() {
     }
 }
 
-void Supervisor::send_log_tail(int fd) {
-    int in = open(rp.logfile.c_str(), O_RDONLY | O_CLOEXEC);
-    if (in < 0) return;
-    off_t sz = lseek(in, 0, SEEK_END);
-    off_t start = sz > 16384 ? sz - 16384 : 0;
-    lseek(in, start, SEEK_SET);
-    char buf[4096];
-    for (;;) {
-        ssize_t n = read(in, buf, sizeof(buf));
-        if (n <= 0) break;
-        if (!write_all(fd, buf, static_cast<size_t>(n))) break;
-    }
-    close(in);
-}
-
 void Supervisor::broadcast(const string& data) {
     for (auto& c : clients) {
         if (c.fd >= 0 && c.mode == Client::ATTACH) {
@@ -558,8 +542,10 @@ void Supervisor::handle_command(Client& c, const string& line) {
             ws.ws_col = static_cast<unsigned short>(std::atoi(parts[2].c_str()));
             if (ws.ws_row && ws.ws_col) ioctl(master, TIOCSWINSZ, &ws);
         }
-        send_log_tail(c.fd);
-        write_all(c.fd, "\n\033[38;5;245m[uml4t] attached — Ctrl-] detaches\033[0m\n");
+        // Do not replay console.log here: a stale "login:" prompt makes users
+        // type into a prompt the guest is no longer showing. Use `logs` for
+        // boot history; this client is a live console only.
+        write_all(c.fd, "\n\033[38;5;245m[uml4t] attached — Ctrl-D detach · Ctrl-] stop · Ctrl-$ SSH\033[0m\n");
     } else if (starts_with(line, "EXEC ")) {
         if (exec_busy) {
             write_all(c.fd, "err busy\n");
@@ -616,7 +602,7 @@ void Supervisor::handle_handshake(Client& c) {
             if (c.fd < 0) return;
             if (c.mode == Client::ATTACH && !c.hs.empty()) {
                 for (unsigned char ch : c.hs) {
-                    if (ch == 0x1d) {
+                    if (ch == 0x04) {
                         close(c.fd);
                         c.fd = -1;
                         return;
@@ -652,7 +638,7 @@ void Supervisor::client_event(Client& c, short revents) {
             if (c.mode == Client::ATTACH) {
                 for (ssize_t i = 0; i < n; ++i) {
                     unsigned char ch = static_cast<unsigned char>(buf[i]);
-                    if (ch == 0x1d) {
+                    if (ch == 0x04) {
                         close(c.fd);
                         c.fd = -1;
                         return;
@@ -779,7 +765,20 @@ void Supervisor::loop() {
             if (n > 0) {
                 for (ssize_t i = 0; i < n; ++i) {
                     unsigned char ch = static_cast<unsigned char>(buf[i]);
-                    if (ch == 0x1d) {
+                    if (ch == 0x04) {
+                        stdin_i = -1;
+                        write_all(STDOUT_FILENO, "\n[uml4t] detached\n");
+                    } else if (ch == 0x14) {
+                        int port = cfg.ssh_port > 0 ? cfg.ssh_port : derive_ssh_port(cfg.name);
+                        string ip = host_lan_ip();
+                        if (ip.empty()) ip = "127.0.0.1";
+                        char msg[256];
+                        std::snprintf(msg, sizeof(msg),
+                                      "\n[uml4t] SSH: root@%s:%d -> guest :22 (root/root)"
+                                      "  [forward is loopback-only]\n",
+                                      ip.c_str(), port);
+                        write_all(STDOUT_FILENO, msg);
+                    } else if (ch == 0x1d) {
                         request_stop();
                     } else if (master >= 0) {
                         write_all(master, reinterpret_cast<char*>(&ch), 1);
@@ -984,7 +983,10 @@ int start_detached(Store& store, const Config& cfg, bool quiet) {
         return 1;
     }
     if (!quiet) ok("started " + cfg.name + " (pid " + std::to_string(pid) + ")");
-    stream_boot_log(rp, before, 20);
+    // Quiet mode is used by `run`, which attaches the live console right away.
+    // Streaming the old log there would show a stale login prompt and delay
+    // the attach by up to 20 s (systemd never prints our "default login:" tag).
+    if (!quiet) stream_boot_log(rp, before, 20);
     if (!quiet && runtime_active(store, cfg.name))
         info("attach with: uml4t console " + cfg.name);
     return 0;
@@ -1098,9 +1100,26 @@ int attach_console(Store& store, const Config& cfg) {
             ssize_t r = read(STDIN_FILENO, buf, sizeof(buf));
             if (r > 0) {
                 for (ssize_t i = 0; i < r; ++i) {
-                    if (static_cast<unsigned char>(buf[i]) == 0x1d) {
+                    unsigned char ch = static_cast<unsigned char>(buf[i]);
+                    if (ch == 0x04) {  // Ctrl-D: detach, guest keeps running
                         done = true;
                         break;
+                    }
+                    if (ch == 0x1d) {  // Ctrl-]: graceful stop via control socket
+                        int sfd = connect_sock(rp.sock);
+                        if (sfd >= 0) { write_all(sfd, "STOP\n"); close(sfd); }
+                        done = true;
+                        break;
+                    }
+                    if (ch == 0x14) {  // Ctrl-$: show SSH forward details
+                        int port = cfg.ssh_port > 0 ? cfg.ssh_port : derive_ssh_port(cfg.name);
+                        string ip = host_lan_ip();
+                        if (ip.empty()) ip = "127.0.0.1";
+                        std::printf("\n[uml4t] SSH: root@%s:%d -> guest :22 (root/root)"
+                                    "  [forward is loopback-only]\n",
+                                    ip.c_str(), port);
+                        std::fflush(stdout);
+                        continue;
                     }
                     write_all(fd, buf + i, 1);
                 }

@@ -10,6 +10,9 @@
 #include <cstring>
 #include <fstream>
 #include <poll.h>
+#include <ifaddrs.h>
+#include <net/if.h>
+#include <netinet/in.h>
 #include <sstream>
 #include <sys/stat.h>
 #include <sys/wait.h>
@@ -342,6 +345,29 @@ int derive_ssh_port(const std::string& name) {
         h *= 1099511628211ULL;
     }
     return 22000 + static_cast<int>(h % 8000);
+}
+
+std::string host_lan_ip() {
+    struct ifaddrs* ifa = nullptr;
+    if (getifaddrs(&ifa) != 0) return "";
+    std::string fallback, preferred;
+    for (struct ifaddrs* cur = ifa; cur != nullptr; cur = cur->ifa_next) {
+        if (cur->ifa_addr == nullptr || cur->ifa_addr->sa_family != AF_INET) continue;
+        if (cur->ifa_flags & IFF_LOOPBACK) continue;
+        char buf[INET_ADDRSTRLEN] = {};
+        auto* sin = reinterpret_cast<struct sockaddr_in*>(cur->ifa_addr);
+        if (inet_ntop(AF_INET, &sin->sin_addr, buf, sizeof(buf)) == nullptr) continue;
+        std::string ip = buf;
+        std::string name = cur->ifa_name != nullptr ? cur->ifa_name : "";
+        if (name.rfind("wlan", 0) == 0 || name.rfind("eth", 0) == 0 ||
+            name.rfind("en", 0) == 0) {
+            preferred = ip;
+            break;
+        }
+        if (fallback.empty()) fallback = ip;
+    }
+    freeifaddrs(ifa);
+    return preferred.empty() ? fallback : preferred;
 }
 
 std::vector<std::string> host_dns_servers() {
