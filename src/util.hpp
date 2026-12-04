@@ -40,6 +40,9 @@ std::string guest_mac(const std::string& name);
 // Deterministic host loopback port that gvproxy forwards to guest:22.
 int derive_ssh_port(const std::string& name);
 
+// First non-loopback IPv4 address (Wi-Fi / Ethernet) for SSH details.
+std::string host_lan_ip();
+
 // Upstream DNS servers to hand to the guest. gvproxy cannot read Android's
 // missing /etc/resolv.conf, so the guest is pointed at the host's configured
 // resolvers (Termux $PREFIX/etc/resolv.conf) plus public fallbacks.

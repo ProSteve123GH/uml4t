@@ -26,6 +26,15 @@ mount -t cgroup2 none /sys/fs/cgroup 2>/dev/null
 mount -t tmpfs tmpfs /tmp 2>/dev/null
 mount -t tmpfs tmpfs /run 2>/dev/null
 
+# Opt-in fast I/O mode (backend.fast_io=1). Skip atime writes on the root disk
+# and keep apt's package cache in RAM. Journal-off is intentionally not used.
+if grep -q 'uml4t.fast_io=1' /proc/cmdline; then
+  mount -o remount,noatime,nodiratime / 2>/dev/null
+  mkdir -p /var/cache/apt/archives
+  mount -t tmpfs -o mode=0755,nosuid,nodev tmpfs /var/cache/apt/archives 2>/dev/null
+  echo "  fast I/O: noatime, apt cache in tmpfs"
+fi
+
 # Hostname comes from the manager as uml4t.hostname=<device model>.
 HOST=$(sed -n 's/.*uml4t\.hostname=\([^ ]*\).*/\1/p' /proc/cmdline)
 [ -z "$HOST" ] && HOST=uml
@@ -37,6 +46,10 @@ grep -q "[[:space:]]$HOST\$" /etc/hosts 2>/dev/null || \
 # /etc/resolv.conf and gvproxy's built-in DNS cannot discover them.
 DNS=$(sed -n 's/.*uml4t\.dns=\([^ ]*\).*/\1/p' /proc/cmdline)
 write_resolv() {
+  # The Ubuntu base ships this as a symlink into /run/systemd/resolve, which
+  # does not survive our fresh tmpfs on /run. Writing through it makes `:` fail,
+  # kills PID 1 and panics the guest.
+  rm -f /etc/resolv.conf 2>/dev/null
   : > /etc/resolv.conf
   if [ -n "$DNS" ]; then
     for ns in $(echo "$DNS" | tr ',' ' '); do
@@ -189,7 +202,4 @@ echo
 cd /root 2>/dev/null || cd /
 while :; do
   /sbin/agetty --noclear tty0 xterm-256color
-  echo
-  echo "  session ended - restarting login"
-  sleep 1
 done

@@ -1,5 +1,7 @@
 #include "store.hpp"
 #include "runtime.hpp"
+#include "sha256.hpp"
+#include "targz.hpp"
 
 #include <algorithm>
 #include <cctype>
@@ -16,7 +18,27 @@
 using std::string;
 using std::vector;
 
-static const char* BASE_TAG = "ubuntu-26.04.1-net3";
+static const char* BASE_TAG = "ubuntu-26.04.1-net6-systemd-dns";
+
+// Real systemd for `create --init systemd`. Pinned from Ubuntu 26.04.1 arm64.
+// Prefer the persistent runtime-assets release; fall back to Ubuntu ports.
+static const char* SYSTEMD_DEBS_FALLBACK =
+    "https://ports.ubuntu.com/ubuntu-ports/pool/main/s/systemd/";
+struct SystemdDeb { const char* file; const char* sha; };
+static const SystemdDeb SYSTEMD_DEBS[] = {
+    {"libsystemd0_262.1-1ubuntu1_arm64.deb",
+     "631e26b1af7d052f84f3a0940b6e160aa63f95254c7872bd814108a67db87fb9"},
+    {"libudev1_262.1-1ubuntu1_arm64.deb",
+     "dc692ecd825bf33e76ee329d95ad1c5ade23cec021e354681aeecdcda1183382"},
+    {"libsystemd-shared_262.1-1ubuntu1_arm64.deb",
+     "4cd27ce66a3feaea31067d619482e5edb80073461c1086f2da03c24765b50729"},
+    {"systemd_262.1-1ubuntu1_arm64.deb",
+     "a78e03139805e0576de44a777f4095967ee82155ba3621ac96013cb07e82370b"},
+    {"systemd-sysv_262.1-1ubuntu1_arm64.deb",
+     "f5e5443bc1b26cc83d3b17ddc353835e7bb115eddeda7cfd529156665cde5dc2"},
+    {"udev_262.1-1ubuntu1_arm64.deb",
+     "3b529b473f1dfd26faa22e5cff8eceea93706723108ccaa6c6ebbc55c05dedde"},
+};
 
 // Kernel, loader, rootfs mirror, userspace network stack and guest support
 // files live in their own GitHub release. That keeps the normal "latest"
@@ -37,12 +59,23 @@ static const char* SUPPORT_ASSET = "guest-support.tar.gz";
 static const char* ROOT_HASH =
     "$6$uml4t$dNwsXH/J2B8pdOh3LYCyps88udFd4CqOJCrPw8WkBe9NsxKWMjKAyenEfolPFi9cKdVYndeMdXL37PP7XAQjj/";
 
+static uint64_t size_bytes(const string& s) {
+    string canonical = cfg::canonical_size(s);
+    uint64_t mult = 1;
+    char last = canonical.empty() ? '\0' : canonical.back();
+    if (last == 'K' || last == 'M' || last == 'G' || last == 'T') {
+        if (last == 'K') mult = 1024ULL;
+        else if (last == 'M') mult = 1024ULL * 1024;
+        else if (last == 'G') mult = 1024ULL * 1024 * 1024;
+        else mult = 1024ULL * 1024 * 1024 * 1024;
+        canonical.pop_back();
+    }
+    if (canonical.empty()) return 0;
+    return strtoull(canonical.c_str(), nullptr, 10) * mult;
+}
+
 static string sha256_of(const fs::path& p) {
-    CmdResult r = run_capture({"sha256sum", p.string()});
-    if (!r.ok()) return "";
-    std::string s = trim(r.out);
-    auto sp = s.find_first_of(" \t");
-    return sp == string::npos ? s : s.substr(0, sp);
+    return sha256_file(p);
 }
 
 static bool sha_matches(const fs::path& p, const string& expected) {
@@ -138,21 +171,18 @@ static void download_asset(const fs::path& manifest, const string& name,
 }
 
 static void fix_hardlinks(const fs::path& tar_path, const fs::path& rootfs) {
-    CmdResult r = run_capture({"tar", "-tvzf", tar_path.string()},
-                              "Resolving hardlinks (Android blocks them)");
-    if (!r.ok()) throw std::runtime_error("cannot list Ubuntu tarball");
+    std::vector<TarEntry> entries;
+    string err;
+    if (!targz_entries(tar_path, entries, &err))
+        throw std::runtime_error("cannot list Ubuntu tarball: " + err);
     int made = 0;
-    for (const string& line : split(r.out, '\n')) {
-        auto pos = line.find(" link to ");
-        if (pos == string::npos) continue;
-        string left = line.substr(0, pos);
-        string target = trim(line.substr(pos + 9));
-        auto sp = left.find_last_of(' ');
-        if (sp == string::npos) continue;
-        string path = trim(left.substr(sp + 1));
+    for (const auto& e : entries) {
+        if (e.type != '1') continue;
+        string path = e.name, target = e.link;
         if (path.empty() || target.empty()) continue;
+        if (path.front() == '/') path.erase(0, 1);
+        if (target.front() == '/') target.erase(0, 1);
         fs::path dst = rootfs / path;
-        if (!target.empty() && target[0] == '/') target.erase(0, 1);
         std::error_code ec;
         ensure_dir(dst.parent_path());
         fs::remove(dst, ec);
@@ -216,6 +246,23 @@ static void install_guest_support(const fs::path& rootfs, const fs::path& tar) {
     }
 }
 
+static void install_systemd(const fs::path& cache, const fs::path& rootfs) {
+    for (const auto& d : SYSTEMD_DEBS) {
+        fs::path deb = cache / d.file;
+        try {
+            download(string(ASSETS_BASE) + d.file, deb, d.sha,
+                     string("systemd component ") + d.file);
+        } catch (...) {
+            download(string(SYSTEMD_DEBS_FALLBACK) + d.file, deb, d.sha,
+                     string("systemd component ") + d.file);
+        }
+        CmdResult x = run_capture({"dpkg-deb", "-x", deb.string(), rootfs.string()},
+                                  "Installing " + string(d.file));
+        if (!x.ok())
+            throw std::runtime_error("cannot extract " + string(d.file) + ": " + trim(x.err));
+    }
+}
+
 Store::Store() {
     string home = getenv_or("HOME");
     if (home.empty()) throw std::runtime_error("HOME is not set");
@@ -224,6 +271,7 @@ Store::Store() {
     cache_dir = root / "cache";
     base_dir = root / "base";
     instances_dir = root / "instances";
+    profiles_dir = root / "profiles";
 }
 
 fs::path Store::base_rootfs() const { return base_dir / "rootfs"; }
@@ -236,7 +284,7 @@ bool Store::base_ready() const {
 }
 
 bool Store::tools_ok(std::vector<string>* missing) const {
-    std::vector<string> need = {"curl", "tar", "gzip", "cpio", "mke2fs", "sha256sum"};
+    std::vector<string> need = {"curl", "tar", "gzip", "cpio", "mke2fs", "sha256sum", "dpkg-deb"};
     for (const string& t : need) {
         if (which(t).empty()) {
             if (missing) missing->push_back(t);
@@ -252,7 +300,7 @@ void Store::setup(bool force) {
         throw std::runtime_error(
             "install dependencies: pkg install -y curl tar gzip cpio e2fsprogs coreutils");
     }
-    for (const fs::path& d : {root, bin_dir, cache_dir, base_dir, instances_dir}) {
+    for (const fs::path& d : {root, bin_dir, cache_dir, base_dir, instances_dir, profiles_dir}) {
         if (!ensure_dir(d)) throw std::runtime_error("cannot create " + d.string());
     }
 
@@ -297,6 +345,7 @@ void Store::setup(bool force) {
 
     fix_hardlinks(tar_path, tmp);
     install_guest_support(tmp, support_tar);
+    install_systemd(cache_dir, tmp);
 
     // Apply the guest-side patches.
     if (!write_file(tmp / "init", INIT_SCRIPT, 0755))
@@ -307,6 +356,33 @@ void Store::setup(bool force) {
         throw std::runtime_error("cannot write guest shutdown helpers");
     if (!write_file(tmp / "root/.bashrc", BASHRC_SCRIPT, 0644))
         throw std::runtime_error("cannot write guest /root/.bashrc");
+
+    // systemd units for guests created with `create --init systemd`.
+    if (!write_file(tmp / "usr/local/sbin/u4t-net", NET_SCRIPT, 0755))
+        throw std::runtime_error("cannot write guest network helper");
+    ensure_dir(tmp / "etc/systemd/system/multi-user.target.wants");
+    struct Unit { const char* name; const char* body; };
+    const Unit units[] = {
+        {"u4t-net.service", NET_UNIT},
+        {"u4t-dropbear.service", DROPBEAR_UNIT},
+        {"u4t-docker.service", DOCKER_UNIT},
+    };
+    for (const auto& u : units) {
+        fs::path dest = tmp / "etc/systemd/system" / u.name;
+        if (!write_file(dest, u.body, 0644))
+            throw std::runtime_error(string("cannot write ") + u.name);
+        fs::path link = tmp / "etc/systemd/system/multi-user.target.wants" / u.name;
+        std::error_code link_ec;
+        fs::remove(link, link_ec);
+        fs::create_symlink("../" + string(u.name), link, link_ec);
+    }
+    // UML's console is tty0; stock Ubuntu only enables getty@tty1.
+    {
+        fs::path link = tmp / "etc/systemd/system/multi-user.target.wants/getty@tty0.service";
+        std::error_code link_ec;
+        fs::remove(link, link_ec);
+        fs::create_symlink("/usr/lib/systemd/system/getty@.service", link, link_ec);
+    }
     if (!set_root_password(tmp))
         throw std::runtime_error("cannot set the default guest password");
     write_file(tmp / "etc/issue",
@@ -316,7 +392,7 @@ void Store::setup(bool force) {
     run_capture({"chmod", "-R", "go+rX", tmp.string()});
 
     if (!fs::exists(tmp / "bin/bash") || !fs::exists(tmp / "usr/bin/coreutils") ||
-        !fs::exists(tmp / "init"))
+        !fs::exists(tmp / "init") || !fs::exists(tmp / "sbin/init"))
         throw std::runtime_error("extracted rootfs is incomplete");
 
     fs::path final = base_rootfs();
@@ -385,16 +461,7 @@ void Store::validate_name(const string& name) {
 }
 
 bool Store::valid_size(const string& s) {
-    if (s.empty()) return false;
-    size_t digits = s.size();
-    char last = s.back();
-    if (last == 'K' || last == 'k' || last == 'M' || last == 'm' || last == 'G' ||
-        last == 'g' || last == 'T' || last == 't')
-        digits = s.size() - 1;
-    if (digits == 0) return false;
-    for (size_t i = 0; i < digits; ++i)
-        if (s[i] < '0' || s[i] > '9') return false;
-    return true;
+    return cfg::valid_size(s);
 }
 
 bool Store::exists(const string& name) const {
@@ -415,51 +482,26 @@ fs::path Store::runtime_dir(const string& name) const {
 }
 
 Config Store::load(const string& name) const {
-    Config c;
-    c.name = name;
     fs::path p = instance_dir(name) / "config";
-    bool found = false;
-    string data = read_file(p, &found);
-    if (!found) throw std::runtime_error("no such container: " + name);
-    for (const string& raw : split(data, '\n')) {
-        string line = trim(raw);
-        if (line.empty() || line[0] == '#') continue;
-        auto eq = line.find('=');
-        if (eq == string::npos) continue;
-        string k = trim(line.substr(0, eq));
-        string v = trim(line.substr(eq + 1));
-        if (k == "name") c.name = v;
-        else if (k == "mem") c.mem = v;
-        else if (k == "cpus") c.cpus = std::max(1, std::atoi(v.c_str()));
-        else if (k == "disk_size") c.disk_size = v;
-        else if (k == "data_size") c.data_size = v;
-        else if (k == "image") c.image = v;
-        else if (k == "hostname") c.hostname = v;
-        else if (k == "network") c.network = (v != "0" && v != "false" && v != "off");
-        else if (k == "ssh_port") c.ssh_port = std::atoi(v.c_str());
-        else if (k == "created") c.created = v;
-    }
+    Config c = cfg::load(p);
+    c.name = name;
     if (c.hostname.empty()) c.hostname = detect_hostname();
     if (c.ssh_port == 0) c.ssh_port = derive_ssh_port(c.name);
+    if (c.dns.empty()) c.dns = host_dns_servers();
     return c;
 }
 
-void Store::save(const Config& cfg) const {
-    ensure_dir(instance_dir(cfg.name));
-    string data;
-    data += "name=" + cfg.name + "\n";
-    data += "mem=" + cfg.mem + "\n";
-    data += "cpus=" + std::to_string(cfg.cpus) + "\n";
-    data += "disk_size=" + cfg.disk_size + "\n";
-    data += "data_size=" + cfg.data_size + "\n";
-    data += "image=" + cfg.image + "\n";
-    data += "hostname=" + (cfg.hostname.empty() ? detect_hostname() : cfg.hostname) + "\n";
-    data += "network=" + string(cfg.network ? "1" : "0") + "\n";
-    data += "ssh_port=" + std::to_string(cfg.ssh_port > 0 ? cfg.ssh_port :
-                                         derive_ssh_port(cfg.name)) + "\n";
-    data += "created=" + (cfg.created.empty() ? now_iso() : cfg.created) + "\n";
-    if (!write_file(instance_dir(cfg.name) / "config", data, 0644))
-        throw std::runtime_error("cannot write config for " + cfg.name);
+void Store::save(const Config& c) const {
+    ensure_dir(instance_dir(c.name));
+    Config fixed = c;
+    fixed.name = c.name;
+    if (fixed.hostname.empty()) fixed.hostname = detect_hostname();
+    if (fixed.ssh_port == 0) fixed.ssh_port = derive_ssh_port(fixed.name);
+    if (fixed.created.empty()) fixed.created = now_iso();
+    if (fixed.dns.empty()) fixed.dns = host_dns_servers();
+    string err;
+    if (!cfg::save(instance_dir(fixed.name) / "config", fixed, &err))
+        throw std::runtime_error("cannot write config for " + fixed.name + ": " + err);
 }
 
 std::vector<Config> Store::list() const {
@@ -519,6 +561,10 @@ void Store::create(const Config& cfg) {
         throw std::runtime_error("invalid disk size: " + cfg.disk_size);
     if (!valid_size(cfg.data_size))
         throw std::runtime_error("invalid data disk size: " + cfg.data_size);
+    if (size_bytes(cfg.disk_size) < 256ULL * 1024 * 1024)
+        throw std::runtime_error("root disk must be at least 256M: " + cfg.disk_size);
+    if (cfg.data_size != "0" && size_bytes(cfg.data_size) < 64ULL * 1024 * 1024)
+        throw std::runtime_error("data disk must be at least 64M: " + cfg.data_size);
     if (cfg.cpus < 1 || cfg.cpus > 64)
         throw std::runtime_error("cpus must be between 1 and 64");
     if (cfg.ssh_port < 0 || (cfg.ssh_port != 0 &&
@@ -590,9 +636,15 @@ std::vector<std::string> Store::kernel_argv(const Config& cfg) const {
         a.push_back("ubd1=" + data_image(cfg.name).string());
     a.push_back("root=/dev/ubda");
     a.push_back("rw");
-    a.push_back("init=/init");
+    a.push_back("init=" + (cfg.init.empty() ? string("/init") : cfg.init));
     a.push_back("stub_exe=" + stub_path().string());
     a.push_back("uml4t.hostname=" + (cfg.hostname.empty() ? detect_hostname() : cfg.hostname));
+    if (cfg.fast_io) {
+        // Opt-in marker for /init: it tries a noatime remount and puts apt's
+        // package cache in tmpfs. Journal-off is deliberately excluded. The
+        // UML kernel rejects noatime in rootflags, so it is not passed here.
+        a.push_back("uml4t.fast_io=1");
+    }
     if (cfg.network) {
         fs::path bess = runtime_dir(cfg.name) / "bess.sock";
         a.push_back("vec0:transport=bess,dst=" + bess.string() +

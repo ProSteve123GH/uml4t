@@ -1,22 +1,10 @@
 #pragma once
 
+#include "config.hpp"
 #include "util.hpp"
 
 #include <string>
 #include <vector>
-
-struct Config {
-    std::string name;
-    std::string mem = "512M";
-    int cpus = 1;
-    std::string disk_size = "2G";
-    std::string data_size = "0";
-    std::string image = "ubuntu-26.04.1";
-    std::string hostname;
-    bool network = true;  // vec0 over BESS -> gvproxy userspace NAT/DNS
-    int ssh_port = 0;     // host 127.0.0.1 port -> guest :22; 0 = derive
-    std::string created;
-};
 
 class Store {
 public:
@@ -25,6 +13,7 @@ public:
     fs::path cache_dir;
     fs::path base_dir;
     fs::path instances_dir;
+    fs::path profiles_dir;
 
     Store();
 

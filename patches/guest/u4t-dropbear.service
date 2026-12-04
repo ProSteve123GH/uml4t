@@ -1,0 +1,15 @@
+[Unit]
+Description=UML4T Dropbear SSH server
+After=network-online.target u4t-net.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStartPre=/bin/mkdir -p /etc/dropbear
+ExecStartPre=/bin/sh -c '[ -s /etc/dropbear/dropbear_ed25519_host_key ] || /usr/bin/dropbearkey -t ed25519 -f /etc/dropbear/dropbear_ed25519_host_key >/dev/null 2>&1'
+ExecStart=/usr/sbin/dropbear -F -p 22
+Restart=always
+RestartSec=1
+
+[Install]
+WantedBy=multi-user.target

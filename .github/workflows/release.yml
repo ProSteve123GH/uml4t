@@ -30,7 +30,29 @@ jobs:
       - name: Publish GitHub release
         uses: softprops/action-gh-release@v2
         with:
+          body: |
+            UML4T 1.2.0
+
+            This is the 2.0 CLI work under the 1.x version line.
+
+            Highlights:
+            - CLI: non-interactive by default, colored v1.1-style help with the
+              ASCII banner, detailed command help, aliases, shell completion,
+              `--json`, `--quiet`, `--verbose`, `--dry-run`, and `--color`.
+            - Instance commands: stats, repair, profiles, config, network
+              forwards, storage usage/grow, export/import, backup/restore.
+            - `create` accepts `--fast-io`, `--io-cache`, `--profile`, and
+              `--init current|systemd`; sizes accept MB/GB and bare GiB/MiB.
+            - `run` attaches to the live console; `run --background` detaches.
+              Console keys: Ctrl-D detach, Ctrl-] stop, Ctrl-$ SSH details.
+            - Guest: optional systemd with pinned packages, networking and
+              Dropbear/Docker units; silent login respawn; `repair --systemd`.
+            - I/O: native SHA-256 and native tar.gz reader; UBD flush fix and
+              vectored I/O patches applied by the runtime-assets pipeline.
+
+            Runtime assets (kernel, base, guest support, systemd packages) are
+            published separately under the persistent `runtime-assets` tag.
           files: |
             uml4t
             SHA256SUMS
-          generate_release_notes: true
+          generate_release_notes: false

@@ -57,6 +57,17 @@ jobs:
           git -C "$RUNNER_TEMP/ksrc" checkout "$KERNEL_COMMIT"
           git -C "$RUNNER_TEMP/ksrc" log --oneline -1
 
+      - name: Apply UML4T kernel patches (UBD flush fix + vectored I/O)
+        working-directory: ${{ runner.temp }}/ksrc
+        run: |
+          set -euo pipefail
+          for p in "$GITHUB_WORKSPACE"/ci/kernel/patches/*.patch; do
+            git apply --check "$p"
+            git apply "$p"
+            echo "applied $(basename "$p")"
+          done
+          git diff --stat
+
       - name: Base config + Docker/network symbols
         working-directory: ${{ runner.temp }}/ksrc
         run: |
@@ -373,11 +384,30 @@ jobs:
           ln -sf ../../bin/dropbearkey stage/usr/local/bin/dropbearkey
 
           tar -czf dist/guest-support.tar.gz -C stage .
-          (cd dist && sha256sum \
+
+      - name: Fetch pinned systemd packages and build manifest
+        run: |
+          set -euo pipefail
+          cd dist
+          sha256sum \
             linux-bionic stub_exe gvproxy-linux-arm64 \
-            ubuntu-base-26.04.1-base-arm64.tar.gz guest-support.tar.gz > SHA256SUMS)
-          cat dist/SHA256SUMS
-          ls -lh dist
+            ubuntu-base-26.04.1-base-arm64.tar.gz guest-support.tar.gz > SHA256SUMS
+          printf '%s\n' \
+            'libsystemd0_262.1-1ubuntu1_arm64.deb 631e26b1af7d052f84f3a0940b6e160aa63f95254c7872bd814108a67db87fb9' \
+            'libudev1_262.1-1ubuntu1_arm64.deb dc692ecd825bf33e76ee329d95ad1c5ade23cec021e354681aeecdcda1183382' \
+            'libsystemd-shared_262.1-1ubuntu1_arm64.deb 4cd27ce66a3feaea31067d619482e5edb80073461c1086f2da03c24765b50729' \
+            'systemd_262.1-1ubuntu1_arm64.deb a78e03139805e0576de44a777f4095967ee82155ba3621ac96013cb07e82370b' \
+            'systemd-sysv_262.1-1ubuntu1_arm64.deb f5e5443bc1b26cc83d3b17ddc353835e7bb115eddeda7cfd529156665cde5dc2' \
+            'udev_262.1-1ubuntu1_arm64.deb 3b529b473f1dfd26faa22e5cff8eceea93706723108ccaa6c6ebbc55c05dedde' |
+          while read -r name sha; do
+            curl -fsSL --retry 3 -o "$name" \
+              "https://ports.ubuntu.com/ubuntu-ports/pool/main/s/systemd/$name"
+            echo "$sha  $name" >> SHA256SUMS
+          done
+          sort -o SHA256SUMS SHA256SUMS
+          sha256sum -c SHA256SUMS
+          cat SHA256SUMS
+          ls -lh
 
       - name: Publish runtime-assets (not the stable release)
         uses: softprops/action-gh-release@v2
@@ -388,9 +418,17 @@ jobs:
             Persistent, non-stable storage for the UML runtime payload.
 
             Contains the CI-built arm64 UML kernel and `stub_exe`, the Ubuntu
-            26.04.1 base mirror, gvproxy v0.9.0, and the guest BusyBox +
-            Dropbear support archive. `SHA256SUMS` is the manifest used by
-            `uml4t setup`.
+            26.04.1 base mirror, gvproxy v0.9.0, the guest BusyBox + Dropbear
+            support archive, and the pinned Ubuntu 26.04.1 systemd `.deb`
+            packages used by `create --init systemd`. `SHA256SUMS` is the
+            manifest used by `uml4t setup`.
+
+            Changelog for this runtime payload:
+            - Apply local UBD patches to the pinned kernel: REQ_OP_FLUSH
+              reaches fdatasync on the writable fd, and adjacent segments use
+              preadv/pwritev on non-COW requests.
+            - Add pinned systemd 262.1-1ubuntu1 arm64 packages and manifest
+              entries for optional systemd guests.
 
             The normal stable release contains only the `uml4t` binary and its
             checksum.
@@ -400,6 +438,7 @@ jobs:
             dist/gvproxy-linux-arm64
             dist/ubuntu-base-26.04.1-base-arm64.tar.gz
             dist/guest-support.tar.gz
+            dist/*.deb
             dist/SHA256SUMS
           make_latest: false
           generate_release_notes: false

@@ -1,0 +1,13 @@
+[Unit]
+Description=UML4T guest networking (vec0 over BESS)
+After=network-pre.target
+Before=network-online.target
+
+[Service]
+Type=oneshot
+Environment=PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+ExecStart=/usr/local/sbin/u4t-net
+RemainAfterExit=yes
+
+[Install]
+WantedBy=multi-user.target

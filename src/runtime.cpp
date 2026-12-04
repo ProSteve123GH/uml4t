@@ -109,6 +109,7 @@ RuntimePaths runtime_paths(const Store& store, const string& name) {
     r.gvproxy_sock = r.dir / "gvproxy.sock";
     r.gvproxy_log = r.dir / "gvproxy.log";
     r.gvproxy_pid = r.dir / "gvproxy.pid";
+    r.gvproxy_config = r.dir / "gvproxy.yaml";
     return r;
 }
 
@@ -178,10 +179,39 @@ private:
     void client_event(Client& c, short revents);
     void handle_handshake(Client& c);
     void handle_command(Client& c, const string& line);
-    void send_log_tail(int fd);
     void broadcast(const string& data);
     void apply_winsize();
 };
+
+static string gvproxy_yaml(const Config& cfg, const RuntimePaths& rp, int port) {
+    string y;
+    y += "listen:\n  - " + string("unix://") + rp.gvproxy_sock.string() + "\n";
+    y += "interfaces:\n  bess: " + string("unixpacket://") + rp.bess.string() + "\n";
+    y += "stack:\n";
+    y += "  subnet: 192.168.127.0/24\n";
+    y += "  gatewayIP: 192.168.127.1\n";
+    y += "  deviceIP: 192.168.127.2\n";
+    y += "  hostIP: 192.168.127.254\n";
+    y += "  gatewayMacAddress: 5a:94:ef:e4:0c:dd\n";
+    y += "  dns:\n";
+    y += "    - name: containers.internal.\n      protected: true\n      records:\n";
+    y += "        - name: gateway\n          ip: 192.168.127.1\n";
+    y += "        - name: host\n          ip: 192.168.127.254\n";
+    y += "    - name: docker.internal.\n      protected: true\n      records:\n";
+    y += "        - name: gateway\n          ip: 192.168.127.1\n";
+    y += "        - name: host\n          ip: 192.168.127.254\n";
+    y += "  dnsSearchDomains:\n    - containers.internal\n    - docker.internal\n";
+    y += "  forwards:\n";
+    y += "    \"127.0.0.1:" + std::to_string(port) + "\": \"192.168.127.2:22\"\n";
+    for (const auto& r : cfg.forwards) {
+        y += "    \"" + r.host + ":" + std::to_string(r.host_port) + "\": \"192.168.127.2:" +
+             std::to_string(r.guest_port) + "\"\n";
+    }
+    y += "  nat:\n    \"192.168.127.254\": \"127.0.0.1\"\n";
+    y += "  gatewayVirtualIPs:\n    - 192.168.127.254\n";
+    y += "  dhcpStaticLeases:\n    \"192.168.127.2\": \"5a:94:ef:e4:0c:ee\"\n";
+    return y;
+}
 
 void Supervisor::start_gvproxy() {
     if (!cfg.network) return;
@@ -191,7 +221,7 @@ void Supervisor::start_gvproxy() {
 
     std::error_code ec;
     for (const fs::path& p : {rp.bess, rp.gvproxy_sock, rp.gvproxy_pid,
-                              rp.gvproxy_log})
+                              rp.gvproxy_log, rp.gvproxy_config})
         fs::remove(p, ec);
 
     int log = open(rp.gvproxy_log.c_str(),
@@ -204,6 +234,10 @@ void Supervisor::start_gvproxy() {
                                  rp.dir.string());
     string api = "unix://" + rp.gvproxy_sock.string();
     string bess = "unixpacket://" + rp.bess.string();
+
+    if (!cfg.forwards.empty() &&
+        !write_file(rp.gvproxy_config, gvproxy_yaml(cfg, rp, port), 0600))
+        throw std::runtime_error("cannot write gvproxy config: " + rp.gvproxy_config.string());
 
     pid_t pid = fork();
     if (pid < 0) {
@@ -224,10 +258,13 @@ void Supervisor::start_gvproxy() {
         dup2(log, STDOUT_FILENO);
         dup2(log, STDERR_FILENO);
         if (log > 2) close(log);
-        std::vector<string> argv = {
-            exe.string(), "-listen", api, "-listen-bess", bess,
-            "-ssh-port", std::to_string(port),
-        };
+        std::vector<string> argv;
+        if (cfg.forwards.empty()) {
+            argv = {exe.string(), "-listen", api, "-listen-bess", bess,
+                    "-ssh-port", std::to_string(port)};
+        } else {
+            argv = {exe.string(), "-config", rp.gvproxy_config.string()};
+        }
         std::vector<char*> av;
         for (auto& s : argv) av.push_back(const_cast<char*>(s.c_str()));
         av.push_back(nullptr);
@@ -417,21 +454,6 @@ void Supervisor::reap() {
     }
 }
 
-void Supervisor::send_log_tail(int fd) {
-    int in = open(rp.logfile.c_str(), O_RDONLY | O_CLOEXEC);
-    if (in < 0) return;
-    off_t sz = lseek(in, 0, SEEK_END);
-    off_t start = sz > 16384 ? sz - 16384 : 0;
-    lseek(in, start, SEEK_SET);
-    char buf[4096];
-    for (;;) {
-        ssize_t n = read(in, buf, sizeof(buf));
-        if (n <= 0) break;
-        if (!write_all(fd, buf, static_cast<size_t>(n))) break;
-    }
-    close(in);
-}
-
 void Supervisor::broadcast(const string& data) {
     for (auto& c : clients) {
         if (c.fd >= 0 && c.mode == Client::ATTACH) {
@@ -520,8 +542,10 @@ void Supervisor::handle_command(Client& c, const string& line) {
             ws.ws_col = static_cast<unsigned short>(std::atoi(parts[2].c_str()));
             if (ws.ws_row && ws.ws_col) ioctl(master, TIOCSWINSZ, &ws);
         }
-        send_log_tail(c.fd);
-        write_all(c.fd, "\n\033[38;5;245m[uml4t] attached — Ctrl-] detaches\033[0m\n");
+        // Do not replay console.log here: a stale "login:" prompt makes users
+        // type into a prompt the guest is no longer showing. Use `logs` for
+        // boot history; this client is a live console only.
+        write_all(c.fd, "\n\033[38;5;245m[uml4t] attached — Ctrl-D detach · Ctrl-] stop · Ctrl-$ SSH\033[0m\n");
     } else if (starts_with(line, "EXEC ")) {
         if (exec_busy) {
             write_all(c.fd, "err busy\n");
@@ -578,7 +602,7 @@ void Supervisor::handle_handshake(Client& c) {
             if (c.fd < 0) return;
             if (c.mode == Client::ATTACH && !c.hs.empty()) {
                 for (unsigned char ch : c.hs) {
-                    if (ch == 0x1d) {
+                    if (ch == 0x04) {
                         close(c.fd);
                         c.fd = -1;
                         return;
@@ -614,7 +638,7 @@ void Supervisor::client_event(Client& c, short revents) {
             if (c.mode == Client::ATTACH) {
                 for (ssize_t i = 0; i < n; ++i) {
                     unsigned char ch = static_cast<unsigned char>(buf[i]);
-                    if (ch == 0x1d) {
+                    if (ch == 0x04) {
                         close(c.fd);
                         c.fd = -1;
                         return;
@@ -660,6 +684,24 @@ void Supervisor::loop() {
         if (g_winch) {
             g_winch = 0;
             if (fg) apply_winsize();
+        }
+        if (child_exited) {
+            // The guest kernel has exited. Hang up the console so attached
+            // clients see EOF and the supervisor can tear the instance down;
+            // otherwise the pty master keeps the loop alive forever and the
+            // instance looks "running" after a guest `poweroff` (stuck).
+            if (master >= 0) {
+                close(master);
+                master = -1;
+            }
+            for (auto& c : clients) {
+                if (c.fd < 0) continue;
+                write_all(c.fd, "\r\n[uml4t] guest exited\r\n");
+                close(c.fd);
+                c.fd = -1;
+            }
+            if (fg) write_all(STDOUT_FILENO, "\n[uml4t] guest exited\n");
+            break;
         }
         if (child_exited && master < 0 && clients.empty()) break;
 
@@ -723,7 +765,20 @@ void Supervisor::loop() {
             if (n > 0) {
                 for (ssize_t i = 0; i < n; ++i) {
                     unsigned char ch = static_cast<unsigned char>(buf[i]);
-                    if (ch == 0x1d) {
+                    if (ch == 0x04) {
+                        stdin_i = -1;
+                        write_all(STDOUT_FILENO, "\n[uml4t] detached\n");
+                    } else if (ch == 0x14) {
+                        int port = cfg.ssh_port > 0 ? cfg.ssh_port : derive_ssh_port(cfg.name);
+                        string ip = host_lan_ip();
+                        if (ip.empty()) ip = "127.0.0.1";
+                        char msg[256];
+                        std::snprintf(msg, sizeof(msg),
+                                      "\n[uml4t] SSH: root@%s:%d -> guest :22 (root/root)"
+                                      "  [forward is loopback-only]\n",
+                                      ip.c_str(), port);
+                        write_all(STDOUT_FILENO, msg);
+                    } else if (ch == 0x1d) {
                         request_stop();
                     } else if (master >= 0) {
                         write_all(master, reinterpret_cast<char*>(&ch), 1);
@@ -840,12 +895,15 @@ static bool stream_boot_log(const RuntimePaths& rp, uint64_t offset, int seconds
     while (Clock::now() < deadline) {
         string data = read_file(rp.logfile);
         if (data.size() > offset) {
-            std::fwrite(data.data() + offset, 1, data.size() - offset, stdout);
+            // Only inspect bytes written by this boot; the logfile is appended
+            // across restarts and may contain an older panic/login prompt.
+            string fresh = data.substr(offset);
+            std::fwrite(fresh.data(), 1, fresh.size(), stdout);
             std::fflush(stdout);
             offset = data.size();
-            printed += data.size();
-            if (data.find("default login:") != string::npos) { ready = true; break; }
-            if (data.find("Kernel panic") != string::npos) { panic = true; break; }
+            printed += fresh.size();
+            if (fresh.find("default login:") != string::npos) { ready = true; break; }
+            if (fresh.find("Kernel panic") != string::npos) { panic = true; break; }
         }
         usleep(120000);
     }
@@ -874,6 +932,11 @@ void cleanup_orphan_runtime(const Store& store, const string& name) {
     fs::remove(rp.bess, ec);
     fs::remove(rp.gvproxy_sock, ec);
     fs::remove(rp.gvproxy_pid, ec);
+    fs::remove(rp.gvproxy_config, ec);
+    fs::remove(rp.sock, ec);
+    fs::remove(rp.pidfile, ec);
+    fs::remove(rp.guestpid, ec);
+    fs::remove(rp.modefile, ec);
 }
 
 int run_foreground(Store& store, const Config& cfg) {
@@ -885,7 +948,7 @@ int run_foreground(Store& store, const Config& cfg) {
     return sup.run(-1);
 }
 
-int start_detached(Store& store, const Config& cfg) {
+int start_detached(Store& store, const Config& cfg, bool quiet) {
     RuntimePaths rp = runtime_paths(store, cfg.name);
     uint64_t before = ::file_size(rp.logfile);
     int p[2];
@@ -919,9 +982,12 @@ int start_detached(Store& store, const Config& cfg) {
         fail(line.empty() ? "daemon did not start" : line.substr(4));
         return 1;
     }
-    ok("started " + cfg.name + " (pid " + std::to_string(pid) + ")");
-    stream_boot_log(rp, before, 20);
-    if (runtime_active(store, cfg.name))
+    if (!quiet) ok("started " + cfg.name + " (pid " + std::to_string(pid) + ")");
+    // Quiet mode is used by `run`, which attaches the live console right away.
+    // Streaming the old log there would show a stale login prompt and delay
+    // the attach by up to 20 s (systemd never prints our "default login:" tag).
+    if (!quiet) stream_boot_log(rp, before, 20);
+    if (!quiet && runtime_active(store, cfg.name))
         info("attach with: uml4t console " + cfg.name);
     return 0;
 }
@@ -1034,9 +1100,26 @@ int attach_console(Store& store, const Config& cfg) {
             ssize_t r = read(STDIN_FILENO, buf, sizeof(buf));
             if (r > 0) {
                 for (ssize_t i = 0; i < r; ++i) {
-                    if (static_cast<unsigned char>(buf[i]) == 0x1d) {
+                    unsigned char ch = static_cast<unsigned char>(buf[i]);
+                    if (ch == 0x04) {  // Ctrl-D: detach, guest keeps running
                         done = true;
                         break;
+                    }
+                    if (ch == 0x1d) {  // Ctrl-]: graceful stop via control socket
+                        int sfd = connect_sock(rp.sock);
+                        if (sfd >= 0) { write_all(sfd, "STOP\n"); close(sfd); }
+                        done = true;
+                        break;
+                    }
+                    if (ch == 0x14) {  // Ctrl-$: show SSH forward details
+                        int port = cfg.ssh_port > 0 ? cfg.ssh_port : derive_ssh_port(cfg.name);
+                        string ip = host_lan_ip();
+                        if (ip.empty()) ip = "127.0.0.1";
+                        std::printf("\n[uml4t] SSH: root@%s:%d -> guest :22 (root/root)"
+                                    "  [forward is loopback-only]\n",
+                                    ip.c_str(), port);
+                        std::fflush(stdout);
+                        continue;
                     }
                     write_all(fd, buf + i, 1);
                 }
