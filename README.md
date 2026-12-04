@@ -295,7 +295,7 @@ Builds are done in GitHub Actions so your phone does not have to compile. The bi
 statically linked musl C++20 executable produced by Zig 0.17.1.
 
 ```sh
-git clone -b termux https://github.com/ProSteve123GH/uml4t.git
+git clone -b uml4t https://github.com/ProSteve123GH/uml4t.git
 cd uml4t
 ./tools/embed-patches.sh    # regenerate src/guest_files.inc from patches/guest/*
 ./build.sh                  # -> build/uml4t (aarch64-linux-musl, static)

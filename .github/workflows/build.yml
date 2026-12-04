@@ -2,7 +2,7 @@ name: build
 
 on:
   push:
-    branches: [termux]
+    branches: [uml4t]
   pull_request:
   workflow_dispatch:
 

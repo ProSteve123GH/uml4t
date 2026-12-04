@@ -8,7 +8,7 @@ name: runtime-assets
 on:
   workflow_dispatch:
   push:
-    branches: [termux]
+    branches: [uml4t]
     paths:
       - ".github/workflows/runtime-assets.yml"
       - "ci/kernel/**"
