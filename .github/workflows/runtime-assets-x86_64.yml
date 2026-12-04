@@ -72,6 +72,7 @@ jobs:
           # Seed from the curated Docker-capable config and let x86_64
           # olddefconfig drop arm64-only symbols and fill new defaults.
           cp "$GITHUB_WORKSPACE/ci/kernel/cfg-smp.txt" "$RUNNER_TEMP/out/.config"
+          scripts/config --file "$RUNNER_TEMP/out/.config" --disable CONFIG_X86_NATIVE_CPU
           # Close the remaining gaps for iptables-nft/legacy, nftables, ipset,
           # ipvs, IPv6 NAT, bridge filtering, overlay networks and tc so a
           # stock Ubuntu 26.04 Docker install can create networks and publish
@@ -167,7 +168,10 @@ jobs:
         working-directory: ${{ runner.temp }}/ksrc
         run: |
           set -euo pipefail
+          # GCC 15 on the runner otherwise emits x86-64-v3 (BMI2) instructions.
+          # Pin the baseline ISA so the guest boots on pre-Haswell x86_64 hosts.
           make ARCH=um SUBARCH=x86_64 O="$RUNNER_TEMP/out" \
+            KCFLAGS="-march=x86-64 -mtune=generic" \
             -j"$(nproc)" 2>&1 | tee build.log
           test -f "$RUNNER_TEMP/out/linux"
 
@@ -292,7 +296,8 @@ jobs:
             Android/arm64 payload is unchanged.
 
             Contains the CI-built x86_64 UML kernel (`linux-x86_64`, mainline
-            v7.2-rc4 with the UML4T UBD patches applied), its SKAS stub,
+            v7.2-rc4 with the UML4T UBD patches applied, compiled for the
+            baseline x86-64 ISA so pre-Haswell CPUs work), its SKAS stub,
             gvproxy v0.9.0 for amd64, the Ubuntu 26.04.1 amd64 base mirror,
             the guest BusyBox + Dropbear support archive, and the pinned
             Ubuntu 26.04.1 amd64 systemd `.deb` packages. `SHA256SUMS` is the
@@ -310,3 +315,4 @@ jobs:
             dist/SHA256SUMS
           make_latest: false
           generate_release_notes: false
+          overwrite_files: true
