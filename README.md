@@ -324,7 +324,8 @@ archive, and fetch the matching systemd packages.
 ### 1.3.0
 - x86_64 Linux support: `uml4t-x86_64` binary and a separate
   `runtime-assets-x86_64` release (mainline UML v7.2-rc4 kernel, amd64 gvproxy,
-  Ubuntu amd64 base, amd64 guest support and systemd packages).
+  Ubuntu amd64 base, amd64 guest support and systemd packages). The kernel is
+  compiled for the baseline x86-64 ISA so pre-Haswell CPUs work too.
 - Architecture-selected asset names, cache tags and guest reboot syscall
   (142 on arm64, 169 on x86_64); arm64 behavior is unchanged.
 - Both binaries and their checksums are published in the same stable release.
