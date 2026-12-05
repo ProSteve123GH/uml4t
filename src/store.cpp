@@ -6,12 +6,14 @@
 
 #include <algorithm>
 #include <cctype>
+#include <cstdio>
 #include <cstdlib>
 #include <fstream>
 #include <sstream>
 #include <set>
 #include <stdexcept>
 #include <sys/stat.h>
+#include <unistd.h>
 
 // Generated from patches/guest/* by tools/embed-patches.sh at build time.
 #include "guest_files.inc"
@@ -662,6 +664,46 @@ static void verify_rootfs(const fs::path& root) {
         throw std::runtime_error("guest /init is not executable; rerun setup");
 }
 
+// mke2fs -d normally preserves symlinks and modes, but an older e2fsprogs on
+// the host can flatten them into plain files. Rewrite the paths PID 1 depends
+// on directly in the image, so first boot cannot fail with "Exec format error"
+// or "No init found" even when the host's mke2fs mishandled them.
+static void debugfs_cmd(const fs::path& img, const string& cmd) {
+    CmdResult r = run_capture({"debugfs", "-w", "-R", cmd, img.string()});
+    if (!r.ok()) warn("image fix failed (" + cmd + "): " + trim(r.err.empty() ? r.out : r.err));
+}
+
+static void image_write(const fs::path& img, const string& path, const string& body,
+                        unsigned mode) {
+    fs::path tmp = img.string() + ".u4tfix." + std::to_string((long)getpid());
+    if (!write_file(tmp, body, 0600)) {
+        warn("cannot stage image file " + path);
+        return;
+    }
+    debugfs_cmd(img, "rm " + path);
+    debugfs_cmd(img, "write " + tmp.string() + " " + path);
+    char m[16];
+    std::snprintf(m, sizeof(m), "0100%o", mode & 0777u);
+    debugfs_cmd(img, "sif " + path + " mode " + m);
+    fs::remove(tmp);
+}
+
+static void image_symlink(const fs::path& img, const string& path, const string& target) {
+    debugfs_cmd(img, "rm " + path);
+    debugfs_cmd(img, "symlink " + path + " " + target);
+}
+
+static void fix_image_init(const fs::path& img) {
+    image_write(img, "/init", INIT_SCRIPT, 0755);
+    image_write(img, "/usr/local/sbin/poweroff", guest_script(POWEROFF_SCRIPT), 0755);
+    image_write(img, "/usr/local/sbin/reboot", guest_script(REBOOT_SCRIPT), 0755);
+    image_symlink(img, "/bin", "usr/bin");
+    image_symlink(img, "/usr/bin/sh", "dash");
+    image_symlink(img, "/sbin", "usr/sbin");
+    image_symlink(img, "/lib", "usr/lib");
+    image_symlink(img, "/usr/sbin/init", "/usr/lib/systemd/systemd");
+}
+
 void Store::make_images(const Config& cfg) const {
     verify_rootfs(base_rootfs());
     fs::path rootfs = rootfs_image(cfg.name);
@@ -677,6 +719,7 @@ void Store::make_images(const Config& cfg) const {
         fs::remove(rootfs, ec);
         throw std::runtime_error("mke2fs failed:\n" + trim(r.err));
     }
+    fix_image_init(rootfs);
     if (cfg.data_size != "0") {
         fs::path data = data_image(cfg.name);
         fs::remove(data, ec);
