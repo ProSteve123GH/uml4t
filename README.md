@@ -390,6 +390,13 @@ to skip the direct URL entirely, `U4T_PROXY_BASE=<prefix>` to use another proxy,
 `U4T_PROXY_BASE=none` to disable the fallback. `curl` still needs to resolve the proxy
 host normally.
 
+**First boot says "Exec format error" / "permission denied" on x86_64.**
+`create`/`setup` now preflight the base rootfs: it must contain amd64 (or arm64)
+`dash`, systemd and BusyBox binaries, the `bin/sh`/`sbin`/`lib`/`usr/sbin/init` entries
+must still be symlinks, and `/init` must be executable. A copied arm64 rootfs or an old
+`mke2fs -d` that flattened symlinks is rejected with a clear error. Fix: remove
+`~/.uml4t/base` and rerun `setup`.
+
 **Exit killed my VM on an older build.**
 Old `/init` used `exec /bin/bash -i`, so exiting PID 1 panicked the kernel. Current patches
 use a getty respawn loop exactly like Podroid's `::respawn:` inittab entry.

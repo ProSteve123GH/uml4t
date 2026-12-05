@@ -19,6 +19,8 @@
 using std::string;
 using std::vector;
 
+static void verify_rootfs(const fs::path& root);
+
 static const char* BASE_TAG = arch::base_tag;
 
 // Real systemd for `create --init systemd`, pinned from Ubuntu 26.04.1.
@@ -496,6 +498,8 @@ void Store::setup(bool force) {
 
     run_capture({"chmod", "-R", "go+rX", tmp.string()});
 
+    verify_rootfs(tmp);
+
     if (!fs::exists(tmp / "bin/bash") || !fs::exists(tmp / "usr/bin/coreutils") ||
         !fs::exists(tmp / "init") || !fs::exists(tmp / "sbin/init"))
         throw std::runtime_error("extracted rootfs is incomplete");
@@ -625,7 +629,41 @@ std::vector<Config> Store::list() const {
     return out;
 }
 
+// A rootfs copied from the other architecture, or one whose symlinks were
+// flattened by an old mke2fs, boots into "Exec format error" / "No init found"
+// instead of telling the user what is wrong. Reject it before writing an image.
+static void verify_rootfs(const fs::path& root) {
+    const unsigned want = arch::x86_64 ? 0x3e : 0xb7;  // EM_X86_64 / EM_AARCH64
+    auto machine = [](const fs::path& p, unsigned* out) {
+        std::ifstream f(p, std::ios::binary);
+        unsigned char h[20] = {0};
+        if (!f.read((char*)h, sizeof h)) return false;
+        if (h[0] != 0x7f || h[1] != 'E' || h[2] != 'L' || h[3] != 'F') return false;
+        *out = (unsigned)h[18] | ((unsigned)h[19] << 8);
+        return true;
+    };
+    const char* bins[] = {"usr/bin/dash", "usr/lib/systemd/systemd",
+                          "usr/local/bin/busybox"};
+    for (const char* rel : bins) {
+        unsigned m = 0;
+        if (!machine(root / rel, &m) || m != want)
+            throw std::runtime_error(string("rootfs has a wrong-architecture ") + rel +
+                                     "; remove ~/.uml4t/base and rerun setup");
+    }
+    for (const char* rel : {"bin/sh", "sbin", "lib", "usr/sbin/init"}) {
+        std::error_code ec;
+        if (!fs::is_symlink(root / rel, ec))
+            throw std::runtime_error(string("rootfs lost symlink ") + rel +
+                                     "; remove ~/.uml4t/base and rerun setup");
+    }
+    std::error_code ec;
+    auto perms = fs::status(root / "init", ec).permissions();
+    if (ec || (perms & fs::perms::owner_exec) == fs::perms::none)
+        throw std::runtime_error("guest /init is not executable; rerun setup");
+}
+
 void Store::make_images(const Config& cfg) const {
+    verify_rootfs(base_rootfs());
     fs::path rootfs = rootfs_image(cfg.name);
     std::error_code ec;
     fs::remove(rootfs, ec);
