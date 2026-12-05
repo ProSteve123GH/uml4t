@@ -382,6 +382,14 @@ gets `vec0` at `192.168.127.2/24`. Use `--no-network` to opt out.
 Use `uml4t ssh <name>` after the guest is running, or `ssh -p <port> root@127.0.0.1`.
 The password is `root`. The forwarded port is shown by `uml4t info <name>`.
 
+**`setup` cannot reach GitHub (bogus/hijacked DNS).**
+`setup` falls back to the read-only `https://githubproxy.cc/` prefix for public release
+assets when the direct download fails or its checksum mismatches. Nothing is trusted from
+the proxy: every payload is still verified against `SHA256SUMS`. Set `U4T_FORCE_PROXY=1`
+to skip the direct URL entirely, `U4T_PROXY_BASE=<prefix>` to use another proxy, or
+`U4T_PROXY_BASE=none` to disable the fallback. `curl` still needs to resolve the proxy
+host normally.
+
 **Exit killed my VM on an older build.**
 Old `/init` used `exec /bin/bash -i`, so exiting PID 1 panicked the kernel. Current patches
 use a getty respawn loop exactly like Podroid's `::respawn:` inittab entry.

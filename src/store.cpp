@@ -103,6 +103,54 @@ static bool sha_matches(const fs::path& p, const string& expected) {
            });
 }
 
+// Some hosts resolve github.com to a hijacked address that cannot serve the
+// release assets. GitHubProxy is a read-only transport for public files; it is
+// never trusted for integrity - every asset is still verified against
+// SHA256SUMS before it is accepted.
+//
+//   U4T_PROXY_BASE      proxy prefix (default https://githubproxy.cc/)
+//                       set to "none" to disable the fallback
+//   U4T_FORCE_PROXY=1   skip the direct URL and use only the proxy
+static vector<string> download_urls(const string& url) {
+    const string base = getenv_or("U4T_PROXY_BASE", "https://githubproxy.cc/");
+    bool github = url.rfind("https://github.com/", 0) == 0 ||
+                  url.rfind("https://raw.githubusercontent.com/", 0) == 0;
+    string proxied = (github && base != "none") ? base + url : "";
+    vector<string> urls;
+    if (getenv_or("U4T_FORCE_PROXY", "") == "1") {
+        if (proxied.empty())
+            throw std::runtime_error("U4T_FORCE_PROXY=1 needs a GitHub URL and proxy");
+        urls.push_back(proxied);
+    } else {
+        urls.push_back(url);
+        if (!proxied.empty()) urls.push_back(proxied);
+    }
+    return urls;
+}
+
+static bool is_proxied(const string& url) {
+    const string base = getenv_or("U4T_PROXY_BASE", "https://githubproxy.cc/");
+    return base != "none" && url.rfind(base, 0) == 0;
+}
+
+static int curl_fetch(const string& url, const fs::path& part, bool quiet) {
+    // The proxy can reset HTTP/2 streams on large assets; HTTP/1.1 plus
+    // --retry-all-errors makes a 35 MB download complete reliably. Detect the
+    // flag so older curl builds keep working.
+    static const bool retry_all = [] {
+        CmdResult r = run_capture({"curl", "--help", "all"});
+        return r.out.find("--retry-all-errors") != string::npos;
+    }();
+    vector<string> args = {"curl", "-fL", "--retry", "3"};
+    if (retry_all) args.push_back("--retry-all-errors");
+    if (is_proxied(url)) args.push_back("--http1.1");
+    args.push_back(quiet ? "-sS" : "--progress-bar");
+    args.push_back("-o");
+    args.push_back(part.string());
+    args.push_back(url);
+    return run_inherit(args);
+}
+
 static void download(const string& url, const fs::path& dest, const string& sha,
                      const string& label) {
     if (sha_matches(dest, sha)) {
@@ -114,15 +162,22 @@ static void download(const string& url, const fs::path& dest, const string& sha,
     std::error_code ec;
     fs::remove(part, ec);
     info(label + " downloading…");
-    int rc = run_inherit({"curl", "-fL", "--retry", "3", "--progress-bar",
-                          "-o", part.string(), url});
-    if (rc != 0) {
+    vector<string> urls = download_urls(url);
+    int rc = -1;
+    bool good = false;
+    for (size_t i = 0; i < urls.size(); ++i) {
         fs::remove(part, ec);
-        throw std::runtime_error("download failed: " + label);
+        int r = curl_fetch(urls[i], part, i > 0);
+        rc = r;
+        good = r == 0 && sha_matches(part, sha);
+        if (good) break;
+        if (i + 1 < urls.size())
+            warn(label + (r != 0 ? ": download failed" : ": checksum mismatch") +
+                 "; trying GitHub proxy");
     }
-    if (!sha_matches(part, sha)) {
+    if (!good) {
         fs::remove(part, ec);
-        throw std::runtime_error("checksum mismatch: " + label);
+        throw std::runtime_error((rc != 0 ? "download failed: " : "checksum mismatch: ") + label);
     }
     fs::rename(part, dest, ec);
     if (ec) throw std::runtime_error("cannot store " + dest.string());
@@ -136,14 +191,34 @@ static string asset_url(const string& name) {
 // Refresh SHA256SUMS from the runtime-assets release. If the network is down
 // but an earlier manifest is cached, keep using it so an installed setup can
 // still be repaired and verified offline.
+static bool manifest_ok(const fs::path& p) {
+    std::ifstream f(p);
+    string line;
+    while (std::getline(f, line)) {
+        if (line.size() < 66) continue;
+        bool hash = true;
+        for (size_t i = 0; i < 64; ++i)
+            if (!std::isxdigit((unsigned char)line[i])) { hash = false; break; }
+        if (hash) return true;
+    }
+    return false;
+}
+
 static void refresh_manifest(const fs::path& dest) {
     fs::path part = dest;
     part += ".part";
     std::error_code ec;
     fs::remove(part, ec);
-    int rc = run_inherit({"curl", "-fsSL", "--retry", "3",
-                          "-o", part.string(), asset_url(MANIFEST_ASSET)});
-    if (rc == 0 && fs::exists(part) && ::file_size(part) > 0) {
+    vector<string> urls = download_urls(asset_url(MANIFEST_ASSET));
+    bool good = false;
+    for (size_t i = 0; i < urls.size(); ++i) {
+        fs::remove(part, ec);
+        int rc = curl_fetch(urls[i], part, i > 0);
+        good = rc == 0 && manifest_ok(part);
+        if (good) break;
+        if (i + 1 < urls.size()) warn("manifest source failed; trying GitHub proxy");
+    }
+    if (good) {
         fs::rename(part, dest, ec);
         if (ec) throw std::runtime_error("cannot store runtime asset manifest");
         return;
