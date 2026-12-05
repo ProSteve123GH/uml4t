@@ -1,5 +1,5 @@
 build/
-tools/*.o
+**/tools/*.o
 *.ext4
 *.cpio
 *.cpio.gz

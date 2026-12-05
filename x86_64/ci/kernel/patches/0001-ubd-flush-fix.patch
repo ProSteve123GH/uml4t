@@ -1,0 +1,27 @@
+--- a/arch/um/drivers/ubd_kern.c
++++ b/arch/um/drivers/ubd_kern.c
+@@ -1414,8 +1414,10 @@
+ 	/* FLUSH is really a special case, we cannot "case" it with others */
+ 
+ 	if (req_op(req->req) == REQ_OP_FLUSH) {
+-		/* fds[0] is always either the rw image or our cow file */
+-		req->error = map_error(-os_sync_file(req->fds[0]));
++		/* fds[1] is always dev->fd: the writable image (COW data
++		 * file when COW is in use). fds[0] is the read-only
++		 * backing file in COW mode and must not be synced here. */
++		req->error = map_error(-os_sync_file(req->fds[1]));
+ 		return;
+ 	}
+ 
+@@ -1516,6 +1518,11 @@
+ 			int i;
+ 
+ 			io_count++;
++			/* REQ_OP_FLUSH carries desc_cnt == 0. do_io() handles
++			 * it before touching desc, so dispatch it explicitly. */
++			if (req_op(req->req) == REQ_OP_FLUSH)
++				do_io(req, NULL);
++
+ 			for (i = 0; !req->error && i < req->desc_cnt; i++)
+ 				do_io(req, &(req->io_desc[i]));
+ 

@@ -10,7 +10,7 @@ on:
     branches: [uml4t]
     paths:
       - ".github/workflows/runtime-assets-x86_64.yml"
-      - "ci/kernel/**"
+      - "x86_64/ci/kernel/**"
 
 permissions:
   contents: write
@@ -57,7 +57,7 @@ jobs:
         working-directory: ${{ runner.temp }}/ksrc
         run: |
           set -euo pipefail
-          for p in "$GITHUB_WORKSPACE"/ci/kernel/patches/*.patch; do
+          for p in "$GITHUB_WORKSPACE"/x86_64/ci/kernel/patches/*.patch; do
             git apply --check "$p"
             git apply "$p"
             echo "applied $(basename "$p")"
@@ -71,7 +71,7 @@ jobs:
           mkdir -p "$RUNNER_TEMP/out"
           # Seed from the curated Docker-capable config and let x86_64
           # olddefconfig drop arm64-only symbols and fill new defaults.
-          cp "$GITHUB_WORKSPACE/ci/kernel/cfg-smp.txt" "$RUNNER_TEMP/out/.config"
+          cp "$GITHUB_WORKSPACE/x86_64/ci/kernel/cfg-smp.txt" "$RUNNER_TEMP/out/.config"
           scripts/config --file "$RUNNER_TEMP/out/.config" --disable CONFIG_X86_NATIVE_CPU
           # Close the remaining gaps for iptables-nft/legacy, nftables, ipset,
           # ipvs, IPv6 NAT, bridge filtering, overlay networks and tc so a

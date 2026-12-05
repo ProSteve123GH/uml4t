@@ -20,14 +20,15 @@ jobs:
           version: 0.17.1
 
       - name: Build release binaries
+        # arm64/ is the frozen stable code; x86_64/ is the experimental line.
         run: |
-          ./build.sh
-          TARGET=x86_64-linux-musl OUT=build/uml4t-x86_64 ./build.sh
+          (cd arm64 && ./build.sh)
+          (cd x86_64 && TARGET=x86_64-linux-musl OUT=build/uml4t-x86_64 ./build.sh)
 
       - name: Checksums
         run: |
-          cp build/uml4t uml4t
-          cp build/uml4t-x86_64 uml4t-x86_64
+          cp arm64/build/uml4t uml4t
+          cp x86_64/build/uml4t-x86_64 uml4t-x86_64
           sha256sum uml4t uml4t-x86_64 > SHA256SUMS
 
       - name: Publish GitHub release

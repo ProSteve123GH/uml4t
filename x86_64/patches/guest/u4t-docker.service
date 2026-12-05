@@ -1,0 +1,12 @@
+[Unit]
+Description=UML4T Docker daemon (installed inside the guest)
+After=network-online.target
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/dockerd
+Restart=on-failure
+RestartSec=2
+
+[Install]
+WantedBy=multi-user.target

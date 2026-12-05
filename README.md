@@ -1,6 +1,10 @@
 # UML4T
 
-**Current release: 1.3.0** — adds an x86_64 Linux build beside the Android/arm64 one.
+**Current stable release: 1.3.0** (arm64). The x86_64 variant is experimental (1.3.2 beta).
+
+The repository keeps **two independent source trees** so neither line affects the other:
+`arm64/` is the frozen stable code (v1.3.0), and `x86_64/` is the experimental line.
+Each directory has its own `build.sh`, `Makefile`, `src/`, `patches/`, `ci/` and `tools/`.
 
 **A single, static C++ binary per host architecture that manages Ubuntu 26.04 User-Mode
 Linux containers on Termux / Android or x86_64 Linux.**
@@ -347,6 +351,14 @@ archive, and fetch the matching systemd packages.
 ### Layout
 
 ```
+arm64/                 frozen stable source tree (v1.3.0)
+  build.sh, Makefile   build the aarch64/Termux binary from this directory
+  src/, patches/, ci/, tools/   same layout as below
+x86_64/                experimental source tree (v1.3.2 beta line)
+  build.sh, Makefile   build the x86_64 Linux binary from this directory
+  src/, patches/, ci/, tools/   same layout as below
+
+Each source tree contains:
 src/
   util.hpp/.cpp        colors, spinners, device/hostname detection, shell helpers
   sha256.hpp/.cpp      native SHA-256 for asset verification
