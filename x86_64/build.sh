@@ -25,5 +25,5 @@ zig c++ \
     tools/miniz_tinfl.o \
     -o "$OUT"
 
-file "$OUT"
+command -v file >/dev/null 2>&1 && file "$OUT" || true
 ls -lh "$OUT"

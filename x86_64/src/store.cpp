@@ -12,6 +12,7 @@
 #include <sstream>
 #include <set>
 #include <stdexcept>
+#include <utility>
 #include <sys/stat.h>
 #include <unistd.h>
 
@@ -108,28 +109,100 @@ static bool sha_matches(const fs::path& p, const string& expected) {
 }
 
 // Some hosts resolve github.com to a hijacked address that cannot serve the
-// release assets. GitHubProxy is a read-only transport for public files; it is
-// never trusted for integrity - every asset is still verified against
-// SHA256SUMS before it is accepted.
+// release assets. Pin the real GitHub IPs with curl --resolve first, then fall
+// back to the read-only GitHubProxy transport, and only then to plain DNS.
+// GitHubProxy is never trusted for integrity - every asset is still verified
+// against SHA256SUMS before it is accepted.
 //
-//   U4T_PROXY_BASE      proxy prefix (default https://githubproxy.cc/)
-//                       set to "none" to disable the fallback
-//   U4T_FORCE_PROXY=1   skip the direct URL and use only the proxy
-static vector<string> download_urls(const string& url) {
+// Environment overrides:
+//   U4T_PIN_IPS=none       disable IP pinning (order: proxy, then direct DNS)
+//   U4T_GITHUB_IPS=ip,...  frontend IPs (github.com, api and codeload)
+//   U4T_ASSET_IPS=ip,...   CDN IPs (raw, objects and release-assets)
+//   U4T_PROXY_BASE         proxy prefix (default https://githubproxy.cc/)
+//                          set to "none" to disable the fallback
+//   U4T_FORCE_PROXY=1      skip pinning and direct DNS, use the proxy only
+static const char* const GITHUB_FRONTENDS[] = {
+    "github.com", "api.github.com", "codeload.github.com"};
+static const char* const GITHUB_CDN[] = {
+    "raw.githubusercontent.com", "objects.githubusercontent.com",
+    "release-assets.githubusercontent.com"};
+static const char* const DEFAULT_GITHUB_IPS[] = {
+    "140.82.112.3", "140.82.113.3", "140.82.114.3", "140.82.116.3",
+    "140.82.121.3"};
+static const char* const DEFAULT_ASSET_IPS[] = {
+    "185.199.108.133", "185.199.109.133", "185.199.110.133",
+    "185.199.111.133"};
+
+struct FetchCandidate {
+    string url;
+    vector<string> extra_args;
+    string hint;      // named in the warning that tries this candidate
+    string tried_ip;  // non-empty when this candidate pins an IP
+};
+
+static vector<string> env_ips(const string& value, const char* const* defaults,
+                              size_t count) {
+    vector<string> ips;
+    if (value.empty()) {
+        for (size_t i = 0; i < count; ++i) ips.push_back(defaults[i]);
+        return ips;
+    }
+    for (const string& raw : split(value, ',')) {
+        string ip = trim(raw);
+        if (ip.empty()) continue;
+        if (std::find(ips.begin(), ips.end(), ip) == ips.end()) ips.push_back(ip);
+    }
+    return ips;
+}
+
+static bool github_url(const string& url) {
+    for (const char* h : GITHUB_FRONTENDS)
+        if (url.rfind(string("https://") + h + "/", 0) == 0) return true;
+    for (const char* h : GITHUB_CDN)
+        if (url.rfind(string("https://") + h + "/", 0) == 0) return true;
+    return false;
+}
+
+static vector<FetchCandidate> fetch_candidates(const string& url) {
     const string base = getenv_or("U4T_PROXY_BASE", "https://githubproxy.cc/");
-    bool github = url.rfind("https://github.com/", 0) == 0 ||
-                  url.rfind("https://raw.githubusercontent.com/", 0) == 0;
-    string proxied = (github && base != "none") ? base + url : "";
-    vector<string> urls;
+    const bool gh = github_url(url);
+    const string proxied = (gh && base != "none") ? base + url : "";
+    vector<FetchCandidate> out;
     if (getenv_or("U4T_FORCE_PROXY", "") == "1") {
         if (proxied.empty())
             throw std::runtime_error("U4T_FORCE_PROXY=1 needs a GitHub URL and proxy");
-        urls.push_back(proxied);
-    } else {
-        urls.push_back(url);
-        if (!proxied.empty()) urls.push_back(proxied);
+        out.push_back({proxied, {}, "GitHub proxy", ""});
+        return out;
     }
-    return urls;
+    if (gh && getenv_or("U4T_PIN_IPS", "") != "none") {
+        vector<string> fe = env_ips(getenv_or("U4T_GITHUB_IPS", ""),
+                                    DEFAULT_GITHUB_IPS,
+                                    sizeof(DEFAULT_GITHUB_IPS) / sizeof(DEFAULT_GITHUB_IPS[0]));
+        vector<string> cdn = env_ips(getenv_or("U4T_ASSET_IPS", ""),
+                                     DEFAULT_ASSET_IPS,
+                                     sizeof(DEFAULT_ASSET_IPS) / sizeof(DEFAULT_ASSET_IPS[0]));
+        // Every frontend with the first CDN IP, then the first frontend with
+        // each remaining CDN IP: eight attempts cover all frontend/CDN IPs.
+        vector<std::pair<size_t, size_t>> pairs;
+        for (size_t i = 0; i < fe.size(); ++i) pairs.push_back({i, 0});
+        for (size_t j = 1; j < cdn.size(); ++j) pairs.push_back({0, j});
+        for (const auto& p : pairs) {
+            if (out.size() >= 8) break;
+            vector<string> args = {"-4", "--connect-timeout", "10"};
+            for (const char* h : GITHUB_FRONTENDS) {
+                args.push_back("--resolve");
+                args.push_back(string(h) + ":443:" + fe[p.first]);
+            }
+            for (const char* h : GITHUB_CDN) {
+                args.push_back("--resolve");
+                args.push_back(string(h) + ":443:" + cdn[p.second]);
+            }
+            out.push_back({url, args, "GitHub IP " + fe[p.first], fe[p.first]});
+        }
+    }
+    if (!proxied.empty()) out.push_back({proxied, {}, "GitHub proxy", ""});
+    out.push_back({url, {}, "direct DNS", ""});
+    return out;
 }
 
 static bool is_proxied(const string& url) {
@@ -137,7 +210,8 @@ static bool is_proxied(const string& url) {
     return base != "none" && url.rfind(base, 0) == 0;
 }
 
-static int curl_fetch(const string& url, const fs::path& part, bool quiet) {
+static int curl_fetch(const string& url, const fs::path& part, bool quiet,
+                      const vector<string>& extra_args) {
     // The proxy can reset HTTP/2 streams on large assets; HTTP/1.1 plus
     // --retry-all-errors makes a 35 MB download complete reliably. Detect the
     // flag so older curl builds keep working.
@@ -148,6 +222,7 @@ static int curl_fetch(const string& url, const fs::path& part, bool quiet) {
     vector<string> args = {"curl", "-fL", "--retry", "3"};
     if (retry_all) args.push_back("--retry-all-errors");
     if (is_proxied(url)) args.push_back("--http1.1");
+    args.insert(args.end(), extra_args.begin(), extra_args.end());
     args.push_back(quiet ? "-sS" : "--progress-bar");
     args.push_back("-o");
     args.push_back(part.string());
@@ -166,18 +241,21 @@ static void download(const string& url, const fs::path& dest, const string& sha,
     std::error_code ec;
     fs::remove(part, ec);
     info(label + " downloading…");
-    vector<string> urls = download_urls(url);
+    vector<FetchCandidate> candidates = fetch_candidates(url);
     int rc = -1;
     bool good = false;
-    for (size_t i = 0; i < urls.size(); ++i) {
+    for (size_t i = 0; i < candidates.size(); ++i) {
+        const FetchCandidate& c = candidates[i];
         fs::remove(part, ec);
-        int r = curl_fetch(urls[i], part, i > 0);
+        int r = curl_fetch(c.url, part, i > 0, c.extra_args);
         rc = r;
         good = r == 0 && sha_matches(part, sha);
         if (good) break;
-        if (i + 1 < urls.size())
-            warn(label + (r != 0 ? ": download failed" : ": checksum mismatch") +
-                 "; trying GitHub proxy");
+        if (i + 1 < candidates.size()) {
+            string tried = c.tried_ip.empty() ? "" : " (GitHub IP " + c.tried_ip + ")";
+            warn(label + (r != 0 ? ": download failed" : ": checksum mismatch") + tried +
+                 "; trying " + candidates[i + 1].hint);
+        }
     }
     if (!good) {
         fs::remove(part, ec);
@@ -213,14 +291,18 @@ static void refresh_manifest(const fs::path& dest) {
     part += ".part";
     std::error_code ec;
     fs::remove(part, ec);
-    vector<string> urls = download_urls(asset_url(MANIFEST_ASSET));
+    vector<FetchCandidate> candidates = fetch_candidates(asset_url(MANIFEST_ASSET));
     bool good = false;
-    for (size_t i = 0; i < urls.size(); ++i) {
+    for (size_t i = 0; i < candidates.size(); ++i) {
+        const FetchCandidate& c = candidates[i];
         fs::remove(part, ec);
-        int rc = curl_fetch(urls[i], part, i > 0);
+        int rc = curl_fetch(c.url, part, i > 0, c.extra_args);
         good = rc == 0 && manifest_ok(part);
         if (good) break;
-        if (i + 1 < urls.size()) warn("manifest source failed; trying GitHub proxy");
+        if (i + 1 < candidates.size()) {
+            string tried = c.tried_ip.empty() ? "" : " (GitHub IP " + c.tried_ip + ")";
+            warn("manifest source failed" + tried + "; trying " + candidates[i + 1].hint);
+        }
     }
     if (good) {
         fs::rename(part, dest, ec);
@@ -353,6 +435,17 @@ static string guest_script(const char* body) {
     return out;
 }
 
+// Quote a path for use as a single word in a /bin/sh -c command line.
+static string sh_quote(const string& s) {
+    string q = "'";
+    for (char c : s) {
+        if (c == '\'') q += "'\\''";
+        else q += c;
+    }
+    q += "'";
+    return q;
+}
+
 static void install_systemd(const fs::path& cache, const fs::path& rootfs) {
     for (const auto& d : SYSTEMD_DEBS) {
         fs::path deb = cache / d.file;
@@ -363,7 +456,12 @@ static void install_systemd(const fs::path& cache, const fs::path& rootfs) {
             download(string(arch::systemd_fallback) + d.file, deb, d.sha,
                      string("systemd component ") + d.file);
         }
-        CmdResult x = run_capture({"dpkg-deb", "-x", deb.string(), rootfs.string()},
+        // dpkg-deb -x spawns its own tar without -C, which resolves archive
+        // paths against that tar's working directory. Feed the fsys tarfile
+        // stream to our own tar with an explicit destination instead.
+        string cmd = "dpkg-deb --fsys-tarfile " + sh_quote(deb.string()) +
+                     " | tar -x --no-same-owner -C " + sh_quote(rootfs.string());
+        CmdResult x = run_capture({"/bin/sh", "-c", cmd},
                                   "Installing " + string(d.file));
         if (!x.ok())
             throw std::runtime_error("cannot extract " + string(d.file) + ": " + trim(x.err));
@@ -385,13 +483,16 @@ fs::path Store::base_rootfs() const { return base_dir / "rootfs"; }
 fs::path Store::kernel_path() const { return bin_dir / KERNEL_ASSET; }
 fs::path Store::stub_path() const { return bin_dir / STUB_ASSET; }
 fs::path Store::gvproxy_path() const { return bin_dir / GVPROXY_ASSET; }
+// Keep UML scratch and archive staging on the store's real filesystem:
+// /dev/shm is frequently noexec in containers and /tmp can be tiny.
+fs::path Store::tmp_dir() const { return root / "tmp"; }
 
 bool Store::base_ready() const {
     return trim(read_file(base_dir / "rootfs" / ".uml4t-ready")) == BASE_TAG;
 }
 
 bool Store::tools_ok(std::vector<string>* missing) const {
-    std::vector<string> need = {"curl", "tar", "gzip", "cpio", "mke2fs", "sha256sum", "dpkg-deb"};
+    std::vector<string> need = {"curl", "tar", "gzip", "mke2fs", "sha256sum", "dpkg-deb"};
     for (const string& t : need) {
         if (which(t).empty()) {
             if (missing) missing->push_back(t);
@@ -405,9 +506,10 @@ void Store::setup(bool force) {
     if (!tools_ok(&missing)) {
         for (const string& m : missing) fail("missing dependency: " + m);
         throw std::runtime_error(
-            "install dependencies: pkg install -y curl tar gzip cpio e2fsprogs coreutils");
+            "install dependencies: pkg install -y curl tar gzip e2fsprogs coreutils (Termux) or apt install -y curl tar gzip e2fsprogs coreutils (Debian/Ubuntu)");
     }
-    for (const fs::path& d : {root, bin_dir, cache_dir, base_dir, instances_dir, profiles_dir}) {
+    // Create the store-local scratch dir so guests never need /dev/shm.
+    for (const fs::path& d : {root, bin_dir, cache_dir, base_dir, instances_dir, profiles_dir, tmp_dir()}) {
         if (!ensure_dir(d)) throw std::runtime_error("cannot create " + d.string());
     }
 
@@ -442,6 +544,8 @@ void Store::setup(bool force) {
     fs::path tmp = base_dir / "rootfs.tmp";
     std::error_code ec;
     fs::remove_all(tmp, ec);
+    if (ec)
+        throw std::runtime_error("cannot clean " + tmp.string() + ": " + ec.message());
     ensure_dir(tmp);
 
     info("extracting Ubuntu base…");
@@ -520,7 +624,7 @@ void Store::doctor() const {
     if (deps) ok("host tools present");
     else {
         fail("missing tools: " + join(missing, ", "));
-        info("fix: pkg install -y curl tar gzip cpio e2fsprogs coreutils");
+        info("fix: pkg install -y curl tar gzip e2fsprogs coreutils (Termux) or apt install -y curl tar gzip e2fsprogs coreutils (Debian/Ubuntu)");
     }
     fs::path manifest = cache_dir / MANIFEST_ASSET;
     auto check_asset = [&](const char* name, const fs::path& p, const char* label) {

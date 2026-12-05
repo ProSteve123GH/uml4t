@@ -24,7 +24,7 @@
 using std::string;
 using std::vector;
 
-static const char* UML4T_VERSION = "1.3.0";
+static const char* UML4T_VERSION = "1.3.2";
 
 // ---------------------------------------------------------------------------
 // helpers
@@ -1329,7 +1329,12 @@ static int export_archive(Store& store, const string& name, const fs::path& out)
         throw std::runtime_error(name + " is running; stop it before export");
     if (dry_run_skip("export " + name + " to " + out.string())) return 0;
 
-    fs::path stage = fs::path(getenv_or("TMPDIR", "/tmp")) /
+    // Stage in the store: containers often mount /tmp small or noexec.
+    // U4T_TMPDIR is the explicit operator override; fall back to the old
+    // /tmp behaviour if the store scratch dir cannot be created.
+    fs::path stage_base = fs::path(getenv_or("U4T_TMPDIR", store.tmp_dir().string()));
+    if (!ensure_dir(stage_base)) stage_base = fs::path(getenv_or("TMPDIR", "/tmp"));
+    fs::path stage = stage_base /
                      ("u4t-export-" + std::to_string(static_cast<long>(getpid())));
     std::error_code ec;
     fs::remove_all(stage, ec);
@@ -1364,7 +1369,12 @@ static int export_archive(Store& store, const string& name, const fs::path& out)
 static int import_archive(Store& store, const fs::path& archive,
                           const string& override_name, bool force) {
     if (!fs::exists(archive)) throw std::runtime_error("no such archive: " + archive.string());
-    fs::path stage = fs::path(getenv_or("TMPDIR", "/tmp")) /
+    // Stage in the store: containers often mount /tmp small or noexec.
+    // U4T_TMPDIR is the explicit operator override; fall back to the old
+    // /tmp behaviour if the store scratch dir cannot be created.
+    fs::path stage_base = fs::path(getenv_or("U4T_TMPDIR", store.tmp_dir().string()));
+    if (!ensure_dir(stage_base)) stage_base = fs::path(getenv_or("TMPDIR", "/tmp"));
+    fs::path stage = stage_base /
                      ("u4t-import-" + std::to_string(static_cast<long>(getpid())));
     std::error_code ec;
     fs::remove_all(stage, ec);

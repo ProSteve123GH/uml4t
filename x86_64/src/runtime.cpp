@@ -391,6 +391,12 @@ void Supervisor::prepare() {
     if (pid == 0) {
         close(ep[0]);
         setenv("TERM", "xterm-256color", 1);
+        // UML picks its scratch dir from $TMPDIR/$TMP/$TEMP and otherwise defaults to
+        // /dev/shm. Containers commonly mount /dev/shm noexec or far too small, which
+        // kills the guest with "PROT_EXEC mmap in /dev/shm...Operation not permitted".
+        // Keep scratch inside the store instead.
+        std::string gtmp = getenv_or("U4T_GUEST_TMPDIR", store.tmp_dir().string());
+        if (ensure_dir(fs::path(gtmp))) setenv("TMPDIR", gtmp.c_str(), 1);
         struct termios t{};
         if (tcgetattr(STDIN_FILENO, &t) == 0) {
             cfmakeraw(&t);

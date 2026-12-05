@@ -43,6 +43,9 @@ public:
     fs::path stub_path() const;
     fs::path gvproxy_path() const;
     fs::path base_rootfs() const;
+    // Scratch inside the store: containers often mount /dev/shm noexec or
+    // tiny, and $TMPDIR may point at an equally unusable /tmp.
+    fs::path tmp_dir() const;
 
     std::vector<std::string> kernel_argv(const Config& cfg) const;
 
