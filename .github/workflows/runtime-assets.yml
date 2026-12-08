@@ -11,7 +11,7 @@ on:
     branches: [uml4t]
     paths:
       - ".github/workflows/runtime-assets.yml"
-      - "ci/kernel/**"
+      - "arm64/ci/kernel/**"
 
 permissions:
   contents: write
@@ -61,7 +61,7 @@ jobs:
         working-directory: ${{ runner.temp }}/ksrc
         run: |
           set -euo pipefail
-          for p in "$GITHUB_WORKSPACE"/ci/kernel/patches/*.patch; do
+          for p in "$GITHUB_WORKSPACE"/arm64/ci/kernel/patches/*.patch; do
             git apply --check "$p"
             git apply "$p"
             echo "applied $(basename "$p")"
@@ -73,7 +73,7 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p "$RUNNER_TEMP/out"
-          cp "$GITHUB_WORKSPACE/ci/kernel/cfg-smp.txt" "$RUNNER_TEMP/out/.config"
+          cp "$GITHUB_WORKSPACE/arm64/ci/kernel/cfg-smp.txt" "$RUNNER_TEMP/out/.config"
           # The pinned upstream config is already Docker-capable for the
           # overlay2 + cgroup v2 + bridge/veth path.  The symbols below close
           # the remaining gaps for iptables-nft/legacy, nftables, ipset/ipvs,

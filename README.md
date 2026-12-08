@@ -1,9 +1,12 @@
 # UML4T
 
-**Current release: 1.3.0** — adds an x86_64 Linux build beside the Android/arm64 one.
+**Current stable release: 1.3.0** (aarch64 / Termux).
 
-**A single, static C++ binary per host architecture that manages Ubuntu 26.04 User-Mode
-Linux containers on Termux / Android or x86_64 Linux.**
+The source lives in `arm64/`, the frozen stable tree (v1.3.0), with its own `build.sh`,
+`Makefile`, `src/`, `patches/`, `ci/` and `tools/`.
+
+**A single, static C++ binary that manages Ubuntu 26.04 User-Mode Linux containers on
+Termux / Android (aarch64).**
 
 UML4T boots a real Linux kernel as an ordinary process, gives each
 container its own sparse ext4 disk(s), a PTY console, a Unix control socket, a userspace
@@ -77,19 +80,14 @@ tools remain only where they are unavoidable: `curl` for `setup` downloads, e2fs
 (`mke2fs`/`e2fsck`/`resize2fs`) for disk create/grow/repair, and the optional `ssh` client
 for `uml4t ssh`.
 
-The stable release contains two manager binaries (`uml4t` for aarch64/Termux and
-`uml4t-x86_64` for x86_64 Linux) plus `SHA256SUMS`. Each architecture has its own
-runtime-assets release, so the two never overwrite each other's payload:
+The stable release contains the manager binary (`uml4t` for aarch64/Termux) plus
+`SHA256SUMS`. Its runtime payload is published in the separate `runtime-assets`
+release (`linux-bionic` / `gvproxy-linux-arm64` / arm64 base).
 
-| Host | Manager | Release | Kernel / gvproxy / base |
-|---|---|---|---|
-| Termux / Android (arm64) | `uml4t` | `runtime-assets` | `linux-bionic` / `gvproxy-linux-arm64` / arm64 base |
-| x86_64 Linux | `uml4t-x86_64` | `runtime-assets-x86_64` | `linux-x86_64` / `gvproxy-linux-amd64` / amd64 base |
-
-Both releases carry `stub_exe`, the Ubuntu 26.04.1 base mirror,
+That release carries `stub_exe`, the Ubuntu 26.04.1 base mirror,
 `guest-support.tar.gz` (BusyBox + Dropbear), and the pinned Ubuntu 26.04.1 systemd
-`.deb` packages used by `create --init systemd`. `SHA256SUMS` in each release is the
-manifest used by that binary's `setup`.
+`.deb` packages used by `create --init systemd`. `SHA256SUMS` there is the manifest
+used by `setup`.
 
 `setup` stores everything under `~/.uml4t`:
 
@@ -296,39 +294,23 @@ statically linked musl C++20 executable produced by Zig 0.17.1.
 
 ```sh
 git clone -b uml4t https://github.com/ProSteve123GH/uml4t.git
-cd uml4t
+cd uml4t/arm64
 ./tools/embed-patches.sh    # regenerate src/guest_files.inc from patches/guest/*
 ./build.sh                  # -> build/uml4t (aarch64-linux-musl, static)
-TARGET=x86_64-linux-musl OUT=build/uml4t-x86_64 ./build.sh   # x86_64 Linux
 ```
 
 `make` / `make install PREFIX=…` are also available. CI
 (`.github/workflows/build.yml`) verifies generated files are current and builds,
-checksums and uploads both binaries. Tagged releases publish `uml4t`, `uml4t-x86_64`
-and `SHA256SUMS`.
+checksums and uploads the binary. Tagged releases publish `uml4t` and `SHA256SUMS`.
 
-Two payload pipelines are separate from the stable release and are not marked "latest":
-
-- `.github/workflows/runtime-assets.yml`: applies the pinned UBD kernel patches
-  (`ci/kernel/patches/`), cross-builds the arm64 UML kernel from
-  `Raymer8639/linux-um-arm64` with NDK r29, and publishes to **`runtime-assets`**.
-- `.github/workflows/runtime-assets-x86_64.yml`: applies the same patches to pinned
-  mainline v7.2-rc4 (`arch/um`, x86_64), builds natively, and publishes to
-  **`runtime-assets-x86_64`**.
-
-Both mirror the Ubuntu 26.04.1 base and gvproxy, build the BusyBox + Dropbear support
-archive, and fetch the matching systemd packages.
+The payload pipeline is separate from the stable release and is not marked "latest":
+`.github/workflows/runtime-assets.yml` applies the pinned UBD kernel patches
+(`arm64/ci/kernel/patches/`), cross-builds the arm64 UML kernel from
+`Raymer8639/linux-um-arm64` with NDK r29, and publishes to **`runtime-assets`**.
+It mirrors the Ubuntu 26.04.1 base and gvproxy, builds the BusyBox + Dropbear support
+archive, and fetches the matching systemd packages.
 
 ## Changelog
-
-### 1.3.0
-- x86_64 Linux support: `uml4t-x86_64` binary and a separate
-  `runtime-assets-x86_64` release (mainline UML v7.2-rc4 kernel, amd64 gvproxy,
-  Ubuntu amd64 base, amd64 guest support and systemd packages). The kernel is
-  compiled for the baseline x86-64 ISA so pre-Haswell CPUs work too.
-- Architecture-selected asset names, cache tags and guest reboot syscall
-  (142 on arm64, 169 on x86_64); arm64 behavior is unchanged.
-- Both binaries and their checksums are published in the same stable release.
 
 ### 1.2.0
 - CLI: non-interactive by default; colored v1.1-style help with the ASCII banner;
@@ -347,6 +329,10 @@ archive, and fetch the matching systemd packages.
 ### Layout
 
 ```
+arm64/                 frozen stable source tree (v1.3.0)
+  build.sh, Makefile   build the aarch64/Termux binary from this directory
+
+Inside arm64/:
 src/
   util.hpp/.cpp        colors, spinners, device/hostname detection, shell helpers
   sha256.hpp/.cpp      native SHA-256 for asset verification
@@ -361,7 +347,7 @@ ci/kernel/             pinned UML config + build helpers
 ci/kernel/patches/     UBD flush fix + vectored I/O patches for the pinned kernel
 tools/embed-patches.sh generates src/guest_files.inc
 tools/miniz_tinfl.{c,h} public-domain inflate (vendored), linked statically
-.github/workflows/     build, stable release and two per-arch runtime-assets pipelines
+.github/workflows/     build, stable release and the runtime-assets pipeline
 ```
 
 ---

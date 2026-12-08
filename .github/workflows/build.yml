@@ -2,7 +2,7 @@ name: build
 
 on:
   push:
-    branches: [uml4t]
+    branches: [uml4t, dev]
   pull_request:
   workflow_dispatch:
 
@@ -20,35 +20,25 @@ jobs:
         with:
           version: 0.17.1
 
+      # arm64/ is the frozen stable line (v1.3.0).
       - name: Verify embedded guest files are current
         run: |
-          ./tools/embed-patches.sh
-          git diff --exit-code -- src/guest_files.inc
+          (cd arm64 && ./tools/embed-patches.sh)
+          git diff --exit-code -- arm64/src/guest_files.inc
 
       - name: Build static aarch64 binary (Termux / Android)
-        run: ./build.sh
-
-      - name: Build static x86_64 binary (Linux)
-        run: TARGET=x86_64-linux-musl OUT=build/uml4t-x86_64 ./build.sh
+        run: cd arm64 && ./build.sh
 
       - name: Record checksums
         run: |
-          sha256sum build/uml4t build/uml4t-x86_64 > build/SHA256SUMS
+          mkdir -p build
+          sha256sum arm64/build/uml4t > build/SHA256SUMS
 
       - name: Upload aarch64 artifact
         uses: actions/upload-artifact@v4
         with:
           name: uml4t-aarch64
           path: |
-            build/uml4t
-            build/SHA256SUMS
-          if-no-files-found: error
-
-      - name: Upload x86_64 artifact
-        uses: actions/upload-artifact@v4
-        with:
-          name: uml4t-x86_64
-          path: |
-            build/uml4t-x86_64
+            arm64/build/uml4t
             build/SHA256SUMS
           if-no-files-found: error
