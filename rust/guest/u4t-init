@@ -1,0 +1,22 @@
+#!/bin/sh
+# UML4T (Rust port): optional hostfs host share, then hand over to the real init.
+# Passed as init= only when [resources] host_share is enabled; the kernel
+# command line then also carries hostfs=<host dir>, uml4t.host_mount=<guest dir>
+# and uml4t.real_init=<real init>.
+PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+export PATH
+[ -r /proc/cmdline ] || mount -t proc proc /proc
+MP=$(sed -n 's/.*uml4t\.host_mount=\([^ ]*\).*/\1/p' /proc/cmdline)
+REAL=$(sed -n 's/.*uml4t\.real_init=\([^ ]*\).*/\1/p' /proc/cmdline)
+[ -z "$REAL" ] && REAL=/init
+if [ -n "$MP" ]; then
+  mkdir -p "$MP"
+  # hostfs mount data is appended to the kernel's hostfs= root, so no data is
+  # passed: mounting with none yields exactly the shared host directory.
+  if mount -t hostfs none "$MP"; then
+    echo "  host share: $MP"
+  else
+    echo "  host share: mount failed" >&2
+  fi
+fi
+exec "$REAL"

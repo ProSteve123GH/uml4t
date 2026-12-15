@@ -193,6 +193,16 @@ jobs:
             -e CONFIG_NET_ACT_SIMP -e CONFIG_NET_ACT_VLAN \
             -e CONFIG_NET_ACT_MIRRED -e CONFIG_NET_ACT_SKBEDIT \
             -e CONFIG_NET_ACT_CSUM -e CONFIG_NET_ACT_CT
+          # Host-side virtio-gpu display for the `uml4t display` viewer. The
+          # viewer is a vhost-user listener and the UML kernel is the client,
+          # so virtio_uml plus the NO_IOMEM/NO_DMA emulation are required.
+          # virtio-input powers keyboard/mouse in the same viewer.
+          scripts/config --file "$RUNNER_TEMP/out/.config" \
+            -e CONFIG_VIRTIO_UML -e CONFIG_UML_IOMEM_EMULATION \
+            -e CONFIG_UML_DMA_EMULATION \
+            -e CONFIG_DRM -e CONFIG_DRM_VIRTIO_GPU \
+            -e CONFIG_DRM_VIRTIO_GPU_KMS \
+            -e CONFIG_INPUT_EVDEV -e CONFIG_VIRTIO_INPUT
 
       - name: Install NDK r29
         run: |

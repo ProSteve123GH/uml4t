@@ -7,3 +7,4 @@ build/
 *.log
 *.part
 .DS_Store
+.tester-tmp/

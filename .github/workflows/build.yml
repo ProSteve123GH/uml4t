@@ -15,30 +15,47 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Install Zig
-        uses: mlugg/setup-zig@v2
+      - name: Set up Android NDK r27c
+        uses: nttld/setup-ndk@v1
         with:
-          version: 0.17.1
+          ndk-version: r27c
 
-      # arm64/ is the frozen stable line (v1.3.0).
-      - name: Verify embedded guest files are current
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android
+
+      - name: Cache Rust build
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: rust -> target
+
+      - name: Host compile check
+        run: cargo build --release --manifest-path rust/Cargo.toml
+
+      - name: Export NDK toolchain path
+        run: echo "NDK=$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64" >> "$GITHUB_ENV"
+
+      - name: Build Android arm64
         run: |
-          (cd arm64 && ./tools/embed-patches.sh)
-          git diff --exit-code -- arm64/src/guest_files.inc
+          export CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="$NDK/bin/aarch64-linux-android24-clang"
+          export CC_aarch64_linux_android="$NDK/bin/aarch64-linux-android24-clang"
+          export AR_aarch64_linux_android="$NDK/bin/llvm-ar"
+          cargo build --release --target aarch64-linux-android --manifest-path rust/Cargo.toml
 
-      - name: Build static aarch64 binary (Termux / Android)
-        run: cd arm64 && ./build.sh
-
-      - name: Record checksums
+      - name: Verify binary dependencies
         run: |
-          mkdir -p build
-          sha256sum arm64/build/uml4t > build/SHA256SUMS
+          NEEDED=$(readelf -d rust/target/aarch64-linux-android/release/uml4t | grep NEEDED || true)
+          echo "$NEEDED"
+          BAD=$(echo "$NEEDED" | grep -vE 'libc\.so|libdl\.so|libm\.so' || true)
+          if [ -n "$BAD" ]; then
+            echo "::error::unexpected shared library dependency: $BAD"
+            exit 1
+          fi
 
       - name: Upload aarch64 artifact
         uses: actions/upload-artifact@v4
         with:
-          name: uml4t-aarch64
-          path: |
-            arm64/build/uml4t
-            build/SHA256SUMS
+          name: uml4t-aarch64-android
+          path: rust/target/aarch64-linux-android/release/uml4t
           if-no-files-found: error
