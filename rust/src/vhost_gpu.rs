@@ -72,7 +72,7 @@ mod ffi {
             off: i64,
         ) -> *mut c_void;
         pub fn munmap(addr: *mut c_void, len: usize) -> c_int;
-        pub fn poll(fds: *mut PollFd, nfds: usize, timeout: c_int) -> c_int;
+        pub fn poll(fds: *mut PollFd, nfds: u32, timeout: c_int) -> c_int;
         pub fn read(fd: c_int, buf: *mut c_void, count: usize) -> isize;
         pub fn write(fd: c_int, buf: *const c_void, count: usize) -> isize;
     }
@@ -1803,7 +1803,7 @@ impl VhostUserBackend {
                     kicks.push((pollfds.len() - 1, queue_index));
                 }
             }
-            let n = unsafe { ffi::poll(pollfds.as_mut_ptr(), pollfds.len(), -1) };
+            let n = unsafe { ffi::poll(pollfds.as_mut_ptr(), pollfds.len() as u32, -1) };
             if n < 0 {
                 let err = io::Error::last_os_error();
                 if err.kind() == io::ErrorKind::Interrupted {

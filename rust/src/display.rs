@@ -13,10 +13,10 @@
 //! pattern. The resulting `PresentFrame` is polled from the shared `GpuState`
 //! and shown on the Termux:X11 server through `presenter::Window`.
 
-use std::ffi::{c_char, c_int, CString};
+use std::ffi::{c_char, c_int, c_long, CString};
 use std::fs::File;
 use std::io::Write as _;
-use std::os::fd::{AsRawFd, FromRawFd, RawFd};
+use std::os::fd::{AsRawFd, FromRawFd, IntoRawFd, RawFd};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::FileExt;
 use std::os::unix::net::{UnixListener, UnixStream};
@@ -316,19 +316,120 @@ pub fn rgba_to_bgra(rgba: &[u8]) -> Vec<u8> {
 // mock vhost-user client
 // ---------------------------------------------------------------------------
 
-extern "C" {
-    fn memfd_create(name: *const c_char, flags: u32) -> c_int;
-}
+// bionic only exports the memfd wrapper from API 30 and CI links against
+// android24, so go through the raw syscall (Linux 3.17+) and fall back to an
+// anonymous temp file when the kernel does not implement it.
+
+#[cfg(target_arch = "aarch64")]
+const SYS_MEMFD_CREATE: c_long = 279;
+#[cfg(target_arch = "x86_64")]
+const SYS_MEMFD_CREATE: c_long = 319;
 
 const MFD_CLOEXEC: u32 = 1;
+
+const O_RDWR: c_int = 0o2;
+const O_CLOEXEC: c_int = 0o2000000;
+const O_TMPFILE: c_int = 0o20000000 | 0o200000; // __O_TMPFILE | O_DIRECTORY
+
+extern "C" {
+    fn syscall(num: c_long, ...) -> c_long;
+}
+
+#[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+fn memfd_syscall(name: &[u8], flags: u32) -> Option<c_int> {
+    // SAFETY: SYS_MEMFD_CREATE takes (const char *, unsigned int).
+    let fd = unsafe { syscall(SYS_MEMFD_CREATE, name.as_ptr(), flags as c_long) } as c_int;
+    (fd >= 0).then_some(fd)
+}
+
+#[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
+fn memfd_syscall(_name: &[u8], _flags: u32) -> Option<c_int> {
+    None
+}
+
+/// An anonymous, unlinked file fd in `dir`, via `O_TMPFILE` when supported.
+fn open_anonymous(dir: &Path) -> c_int {
+    let mut cpath = dir.as_os_str().as_bytes().to_vec();
+    if cpath.last() != Some(&0) {
+        cpath.push(0);
+    }
+    // SAFETY: path is NUL-terminated; O_TMPFILE needs a mode argument.
+    unsafe {
+        ffi::open(
+            cpath.as_ptr() as *const c_char,
+            O_TMPFILE | O_RDWR | O_CLOEXEC,
+            0o600 as c_int,
+        )
+    }
+}
+
+fn temp_dir() -> PathBuf {
+    if let Some(dir) = std::env::var_os("TMPDIR") {
+        if !dir.is_empty() {
+            return PathBuf::from(dir);
+        }
+    }
+    let android_tmp = Path::new("/data/local/tmp");
+    if android_tmp.is_dir() {
+        return android_tmp.to_path_buf();
+    }
+    std::env::temp_dir()
+}
+
+/// Anonymous memory file without the bionic wrapper; the fd is always CLOEXEC.
+fn memfd_create_compat(name: &[u8], flags: u32) -> c_int {
+    memfd_create_with(name, flags, false)
+}
+
+fn memfd_create_with(name: &[u8], flags: u32, force_fallback: bool) -> c_int {
+    let mut cname = name.to_vec();
+    if cname.last() != Some(&0) {
+        cname.push(0);
+    }
+    if !force_fallback {
+        if let Some(fd) = memfd_syscall(&cname, flags | MFD_CLOEXEC) {
+            return fd;
+        }
+    }
+    let dir = temp_dir();
+    let fd = open_anonymous(&dir);
+    if fd >= 0 {
+        return fd;
+    }
+    // O_TMPFILE unsupported: create a unique file and unlink it right away.
+    // std opens files with O_CLOEXEC on Linux.
+    use std::sync::atomic::{AtomicU32, Ordering};
+    static SEQ: AtomicU32 = AtomicU32::new(0);
+    for _ in 0..32 {
+        let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.subsec_nanos())
+            .unwrap_or(0);
+        let path = dir.join(format!("uml4t-{}-{seq}-{nanos}.tmp", std::process::id()));
+        match std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .open(&path)
+        {
+            Ok(file) => {
+                let _ = std::fs::remove_file(&path);
+                return file.into_raw_fd();
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(_) => break,
+        }
+    }
+    -1
+}
 
 /// A real file-backed guest RAM region; memfd when available (Android 11+),
 /// otherwise an unlinked temporary file.
 fn guest_memory(size: u64) -> Result<File, String> {
-    let name = b"uml4t-display\0";
-    let fd = unsafe { memfd_create(name.as_ptr() as *const c_char, MFD_CLOEXEC) };
+    let fd = memfd_create_compat(b"uml4t-display", MFD_CLOEXEC);
     let file = if fd >= 0 {
-        // SAFETY: memfd_create returned a fresh owned fd.
+        // SAFETY: memfd_create_compat returned a fresh owned fd.
         unsafe { File::from_raw_fd(fd) }
     } else {
         let path = std::env::temp_dir().join(format!("uml4t-display-{}.mem", std::process::id()));
@@ -1393,5 +1494,47 @@ mod tests {
         );
         assert!(translate(&mut t, XEvent::Motion { x: 13, y: 18 }).is_empty());
         assert!(translate(&mut t, XEvent::Expose { x: 0, y: 0, w: 1, h: 1 }).is_empty());
+    }
+
+    fn check_memfd_fd(fd: c_int) {
+        use std::io::{Read, Seek, SeekFrom, Write};
+
+        extern "C" {
+            fn fcntl(fd: c_int, cmd: c_int, ...) -> c_int;
+        }
+        const F_GETFD: c_int = 1;
+        const FD_CLOEXEC: c_int = 1;
+
+        // SAFETY: F_GETFD only inspects the descriptor flags.
+        let fd_flags = unsafe { fcntl(fd, F_GETFD) };
+        assert!(fd_flags >= 0, "F_GETFD failed");
+        assert_ne!(fd_flags & FD_CLOEXEC, 0, "fd is not CLOEXEC");
+
+        // SAFETY: fd is a fresh owned descriptor returned by the helper.
+        let mut file = unsafe { File::from_raw_fd(fd) };
+        let payload = b"uml4t shared memory";
+        file.write_all(payload).unwrap();
+        file.seek(SeekFrom::Start(0)).unwrap();
+        let mut read_back = vec![0u8; payload.len()];
+        file.read_exact(&mut read_back).unwrap();
+        assert_eq!(read_back.as_slice(), payload.as_slice());
+        file.seek(SeekFrom::Start(6)).unwrap();
+        let mut tail = String::new();
+        file.read_to_string(&mut tail).unwrap();
+        assert_eq!(tail, "shared memory");
+    }
+
+    #[test]
+    fn memfd_compat_fd_is_cloexec_and_seekable() {
+        let fd = memfd_create_compat(b"uml4t-test", MFD_CLOEXEC);
+        assert!(fd >= 0, "memfd_create_compat failed");
+        check_memfd_fd(fd);
+    }
+
+    #[test]
+    fn memfd_compat_fallback_fd_is_cloexec_and_seekable() {
+        let fd = memfd_create_with(b"uml4t-test", MFD_CLOEXEC, true);
+        assert!(fd >= 0, "memfd fallback failed");
+        check_memfd_fd(fd);
     }
 }
