@@ -1450,28 +1450,7 @@ impl GpuState {
         {
             return Err(VIRTIO_GPU_RESP_ERR_INVALID_PARAMETER);
         }
-        let row_bytes = (rect.width as usize)
-            .checked_mul(4)
-            .ok_or(VIRTIO_GPU_RESP_ERR_INVALID_PARAMETER)?;
-        let total = row_bytes
-            .checked_mul(rect.height as usize)
-            .ok_or(VIRTIO_GPU_RESP_ERR_INVALID_PARAMETER)?;
-        let mut pixels = Vec::new();
-        pixels
-            .try_reserve_exact(total)
-            .map_err(|_| VIRTIO_GPU_RESP_ERR_OUT_OF_MEMORY)?;
-        for y in 0..rect.height {
-            for x in 0..rect.width {
-                let off = ((u64::from(rect.y + y) * u64::from(resource.width)
-                    + u64::from(rect.x + x)) * 4) as usize;
-                let px = resource
-                    .buffer
-                    .get(off..off + 4)
-                    .ok_or(VIRTIO_GPU_RESP_ERR_INVALID_PARAMETER)?;
-                let rgba = to_rgba(resource.format, [px[0], px[1], px[2], px[3]]);
-                pixels.extend_from_slice(&rgba);
-            }
-        }
+        let pixels = convert_rect(resource.format, &resource.buffer, resource.width, rect)?;
         self.present = Some(PresentFrame { rect, pixels });
         Ok(VIRTIO_GPU_RESP_OK_NODATA)
     }
@@ -1640,7 +1619,9 @@ fn bpp(format: u32) -> Option<usize> {
 }
 
 /// Convert one 4-byte pixel to RGBA byte order (format names are read as
-/// memory byte order).
+/// memory byte order). Kept as the single-pixel reference the row-wise
+/// [`convert_rect`] tests compare against.
+#[cfg(test)]
 fn to_rgba(format: u32, px: [u8; 4]) -> [u8; 4] {
     match format {
         VIRTIO_GPU_FORMAT_B8G8R8A8_UNORM | VIRTIO_GPU_FORMAT_B8G8R8A8_SRGB => {
@@ -1652,6 +1633,75 @@ fn to_rgba(format: u32, px: [u8; 4]) -> [u8; 4] {
         VIRTIO_GPU_FORMAT_X8B8G8R8_UNORM => [px[3], px[2], px[1], 255],
         _ => px,
     }
+}
+
+/// Copy the pixels of `rect` out of a 4-byte-per-pixel resource buffer,
+/// converting them to RGBA byte order.
+///
+/// The format is resolved once per row instead of once per pixel, and each
+/// row's source range is validated with a single bounds check (the buffer is
+/// contiguous, so "every pixel of the row is backed" is exactly one range
+/// check).
+fn convert_rect(format: u32, buffer: &[u8], width: u32, rect: Rect) -> Result<Vec<u8>, u32> {
+    let row_bytes = (rect.width as usize)
+        .checked_mul(4)
+        .ok_or(VIRTIO_GPU_RESP_ERR_INVALID_PARAMETER)?;
+    let total = row_bytes
+        .checked_mul(rect.height as usize)
+        .ok_or(VIRTIO_GPU_RESP_ERR_INVALID_PARAMETER)?;
+    let mut pixels = Vec::new();
+    pixels
+        .try_reserve_exact(total)
+        .map_err(|_| VIRTIO_GPU_RESP_ERR_OUT_OF_MEMORY)?;
+    for y in 0..rect.height {
+        let off = ((u64::from(rect.y + y) * u64::from(width) + u64::from(rect.x)) * 4) as usize;
+        let end = off
+            .checked_add(row_bytes)
+            .ok_or(VIRTIO_GPU_RESP_ERR_INVALID_PARAMETER)?;
+        let row = buffer
+            .get(off..end)
+            .ok_or(VIRTIO_GPU_RESP_ERR_INVALID_PARAMETER)?;
+        match format {
+            VIRTIO_GPU_FORMAT_B8G8R8A8_UNORM | VIRTIO_GPU_FORMAT_B8G8R8A8_SRGB => {
+                let start = pixels.len();
+                pixels.extend_from_slice(row);
+                for px in pixels[start..].chunks_exact_mut(4) {
+                    px.swap(0, 2);
+                }
+            }
+            VIRTIO_GPU_FORMAT_B8G8R8X8_UNORM => {
+                let start = pixels.len();
+                pixels.extend_from_slice(row);
+                for px in pixels[start..].chunks_exact_mut(4) {
+                    px.swap(0, 2);
+                    px[3] = 255;
+                }
+            }
+            VIRTIO_GPU_FORMAT_A8R8G8B8_UNORM => {
+                let start = pixels.len();
+                pixels.extend_from_slice(row);
+                for px in pixels[start..].chunks_exact_mut(4) {
+                    px.rotate_left(1); // [B,G,R,A] -> [G,R,A,B]
+                }
+            }
+            VIRTIO_GPU_FORMAT_X8R8G8B8_UNORM => {
+                let start = pixels.len();
+                pixels.extend_from_slice(row);
+                for px in pixels[start..].chunks_exact_mut(4) {
+                    px.rotate_left(1); // [B,G,R,X] -> [G,R,X,255]
+                    px[3] = 255;
+                }
+            }
+            VIRTIO_GPU_FORMAT_X8B8G8R8_UNORM => {
+                for px in row.chunks_exact(4) {
+                    pixels.extend_from_slice(&[px[3], px[2], px[1], 255]);
+                }
+            }
+            // R8G8B8A8 (and anything else) is already RGBA in memory.
+            _ => pixels.extend_from_slice(row),
+        }
+    }
+    Ok(pixels)
 }
 
 /// Read `out.len()` bytes starting at `offset` across contiguous guest backing
@@ -2486,6 +2536,67 @@ mod tests {
         assert_eq!(resp_kind(&resp), VIRTIO_GPU_RESP_OK_NODATA);
         assert!(gpu.resource(1).is_none());
         assert!(gpu.scanout().is_none());
+    }
+
+    /// The pre-optimization per-pixel conversion, kept as the reference for
+    /// the row-wise [`convert_rect`].
+    fn reference_convert(format: u32, buffer: &[u8], width: u32, rect: Rect) -> Vec<u8> {
+        let mut pixels = Vec::new();
+        for y in 0..rect.height {
+            for x in 0..rect.width {
+                let off = ((u64::from(rect.y + y) * u64::from(width)
+                    + u64::from(rect.x + x))
+                    * 4) as usize;
+                let px = &buffer[off..off + 4];
+                let rgba = to_rgba(format, [px[0], px[1], px[2], px[3]]);
+                pixels.extend_from_slice(&rgba);
+            }
+        }
+        pixels
+    }
+
+    #[test]
+    fn flush_conversion_matches_reference_for_every_format() {
+        let formats = [
+            VIRTIO_GPU_FORMAT_B8G8R8A8_UNORM,
+            VIRTIO_GPU_FORMAT_B8G8R8X8_UNORM,
+            VIRTIO_GPU_FORMAT_A8R8G8B8_UNORM,
+            VIRTIO_GPU_FORMAT_X8R8G8B8_UNORM,
+            VIRTIO_GPU_FORMAT_R8G8B8A8_UNORM,
+            VIRTIO_GPU_FORMAT_X8B8G8R8_UNORM,
+            VIRTIO_GPU_FORMAT_B8G8R8A8_SRGB,
+            VIRTIO_GPU_FORMAT_R8G8B8A8_SRGB,
+        ];
+        let (width, height) = (7u32, 5u32);
+        let buffer: Vec<u8> = (0..width as usize * height as usize * 4)
+            .map(|i| (i * 37 + 11) as u8)
+            .collect();
+        for format in formats {
+            for rect in [
+                Rect { x: 0, y: 0, width: 3, height: 2 },
+                Rect { x: 1, y: 1, width: 4, height: 3 },
+                Rect { x: 2, y: 0, width: 5, height: 5 },
+                Rect { x: 0, y: 4, width: 7, height: 1 },
+                Rect { x: 6, y: 2, width: 1, height: 3 },
+            ] {
+                assert_eq!(
+                    convert_rect(format, &buffer, width, rect).unwrap(),
+                    reference_convert(format, &buffer, width, rect),
+                    "format {format} rect {rect:?}"
+                );
+            }
+        }
+        // A source row that is not fully present is rejected like before.
+        let short = &buffer[..buffer.len() - 1];
+        assert_eq!(
+            convert_rect(
+                formats[0],
+                short,
+                width,
+                Rect { x: 0, y: 4, width: 7, height: 1 }
+            ),
+            Err(VIRTIO_GPU_RESP_ERR_INVALID_PARAMETER)
+        );
     }
 
     #[test]

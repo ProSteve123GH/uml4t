@@ -1,0 +1,6 @@
+*.txt
+*.time
+*.stdout
+*.stderr
+*.out
+*.err

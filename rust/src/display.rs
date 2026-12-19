@@ -1060,6 +1060,7 @@ fn viewer_run(args: &[String]) -> Result<(), String> {
     let mut translator = InputTranslator::new();
     loop {
         let frame = gpu.lock().unwrap().take_present();
+        let presented = frame.is_some();
         if let Some(frame) = frame {
             let bgra = rgba_to_bgra(&frame.pixels);
             let rect = (
@@ -1072,7 +1073,8 @@ fn viewer_run(args: &[String]) -> Result<(), String> {
             window.flush()?;
         }
         let events = window.poll_events();
-        if !events.is_empty() {
+        let had_events = !events.is_empty();
+        if had_events {
             for event in events {
                 translator.translate(event, &mut |ev_type, code, value| {
                     input.push(ev_type, code, value);
@@ -1083,7 +1085,11 @@ fn viewer_run(args: &[String]) -> Result<(), String> {
         if server.is_finished() {
             break;
         }
-        std::thread::sleep(Duration::from_millis(5));
+        // Sleep only when idle: a frame stream or pending input must not be
+        // throttled by the poll interval, while an idle viewer must not spin.
+        if !presented && !had_events {
+            std::thread::sleep(Duration::from_millis(5));
+        }
     }
     let _ = std::fs::remove_file(&sock);
     let _ = std::fs::remove_file(&input_sock);

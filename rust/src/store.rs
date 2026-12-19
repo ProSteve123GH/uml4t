@@ -1186,6 +1186,12 @@ impl Store {
         a.push("con=null".to_string());
         a.push("con0=fd:0,fd:1".to_string());
         a.push(format!("umid=uml4t-{}", cfg.name));
+        // Extra kernel parameters (backend.kernel_args), e.g. seccomp_spin=
+        // or block-layer options for controlled experiments. Split on
+        // whitespace; the kernel command line has no quoting.
+        for arg in cfg.kernel_args.split_whitespace() {
+            a.push(arg.to_string());
+        }
         a
     }
 
@@ -1482,6 +1488,54 @@ mod tests {
         let b = store.kernel_argv(&c);
         assert!(b.contains(&dev));
         assert!(b.contains(&input));
+        std::fs::remove_dir_all(&store.root).ok();
+    }
+
+    #[test]
+    fn kernel_argv_empty_extra_args_leave_argv_unchanged() {
+        let store = tmp_store("argv-extra-empty");
+        let mut c = Config::default();
+        c.name = "dev".to_string();
+        c.hostname = "h".to_string();
+        let base = store.kernel_argv(&c);
+        c.kernel_args = String::new();
+        assert_eq!(store.kernel_argv(&c), base);
+        std::fs::remove_dir_all(&store.root).ok();
+    }
+
+    #[test]
+    fn kernel_argv_extra_args_are_appended_in_order() {
+        let store = tmp_store("argv-extra-order");
+        let mut c = Config::default();
+        c.name = "dev".to_string();
+        c.hostname = "h".to_string();
+        let base = store.kernel_argv(&c);
+        c.kernel_args = "seccomp_spin=0 elevator=mq-deadline".to_string();
+        let a = store.kernel_argv(&c);
+        assert_eq!(&a[..base.len()], &base[..]);
+        assert_eq!(
+            a[base.len()..].to_vec(),
+            vec!["seccomp_spin=0".to_string(), "elevator=mq-deadline".to_string()]
+        );
+        std::fs::remove_dir_all(&store.root).ok();
+    }
+
+    #[test]
+    fn kernel_argv_extra_args_ignore_extra_whitespace() {
+        let store = tmp_store("argv-extra-ws");
+        let mut c = Config::default();
+        c.name = "dev".to_string();
+        c.hostname = "h".to_string();
+        c.kernel_args = "seccomp_spin=0 elevator=mq-deadline".to_string();
+        let a = store.kernel_argv(&c);
+        c.kernel_args = "  seccomp_spin=0\t\televator=mq-deadline  \n".to_string();
+        assert_eq!(store.kernel_argv(&c), a);
+        // Whitespace only adds nothing, like the empty string.
+        c.kernel_args = " \t ".to_string();
+        let mut d = Config::default();
+        d.name = "dev".to_string();
+        d.hostname = "h".to_string();
+        assert_eq!(store.kernel_argv(&c), store.kernel_argv(&d));
         std::fs::remove_dir_all(&store.root).ok();
     }
 

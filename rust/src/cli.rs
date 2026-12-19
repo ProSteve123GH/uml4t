@@ -146,7 +146,7 @@ fn edit_distance(a: &str, b: &str) -> usize {
     prev[b.len()]
 }
 
-fn is_group(s: &str) -> bool {
+pub fn is_group(s: &str) -> bool {
     const GROUPS: [&str; 7] = [
         "system", "instance", "config", "profile", "network", "storage", "backend",
     ];
@@ -320,11 +320,123 @@ Show store, base rootfs and per-instance disk usage. Use --json for automation.\
         "storage-grow" => "Usage: uml4t storage grow <name> <size> [--data]\n\
 Grow a stopped instance's root ext4 image (or --data for /data).\n\
 Example: uml4t storage grow dev 8G\n".to_string(),
-        "config" | "profile" | "network" | "storage" | "backend" => format!(
-            "Usage: uml4t {c} <subcommand>\nRun `uml4t help {c}-<subcommand>` for details.\n"
-        ),
+        "config" | "profile" | "network" | "storage" | "backend" | "instance" | "system" => {
+            group_help(c).unwrap_or_default()
+        }
+        "network-forward" => group_help("network forward").unwrap_or_default(),
         _ => format!("Usage: uml4t {c}\n"),
     }
+}
+
+/// First `Usage: uml4t ...` line of a command's help text, if any.
+pub fn usage_line(canonical: &str) -> String {
+    help_for(canonical)
+        .lines()
+        .find(|line| line.starts_with("Usage: uml4t "))
+        .unwrap_or("")
+        .to_string()
+}
+
+/// Subcommand rows `(argument hint, summary)` for a group path such as
+/// `network`, `instance` or the nested `network forward`.
+fn group_rows(path: &str) -> Option<Vec<(String, &'static str)>> {
+    let top = path.split(' ').next().unwrap_or("");
+    if !is_group(top) {
+        return None;
+    }
+    let prefix = format!("{path} ");
+    let nested = path.contains(' ');
+    let mut rows = Vec::new();
+    for c in commands() {
+        if c.canonical.starts_with("__") || is_group(c.canonical) {
+            continue;
+        }
+        if !nested && c.group != path {
+            continue;
+        }
+        let usage = usage_line(c.canonical);
+        let invocation = match usage.strip_prefix("Usage: uml4t ") {
+            Some(rest) => rest,
+            None => continue,
+        };
+        if nested && !invocation.starts_with(&prefix) {
+            continue;
+        }
+        let hint = invocation.strip_prefix(&prefix).unwrap_or(invocation);
+        rows.push((hint.to_string(), c.summary));
+    }
+    if nested && rows.is_empty() {
+        return None;
+    }
+    Some(rows)
+}
+
+/// Help text for a command group: the group usage line, every subcommand with
+/// its argument hint and one-line summary, then where to find details.
+pub fn group_help(path: &str) -> Option<String> {
+    let rows = group_rows(path)?;
+    let mut s = format!("Usage: uml4t {path} <subcommand>\n");
+    if rows.is_empty() {
+        s.push_str("No subcommands are available in this build.\n");
+        return Some(s);
+    }
+    let width = rows.iter().map(|(hint, _)| hint.len()).max().unwrap_or(0) + 2;
+    s.push_str("\nSubcommands:\n");
+    for (hint, summary) in &rows {
+        if summary.is_empty() {
+            s.push_str(&format!("  {hint}\n"));
+        } else {
+            s.push_str(&format!("  {hint:<width$} {summary}\n"));
+        }
+    }
+    s.push('\n');
+    let footer = match path {
+        "instance" | "system" => "Run `uml4t help <subcommand>` for details.".to_string(),
+        "network forward" => {
+            "Run `uml4t help network forward <subcommand>` for details.".to_string()
+        }
+        _ => format!("Run `uml4t help {path}-<subcommand>` for details."),
+    };
+    s.push_str(&footer);
+    s.push('\n');
+    Some(s)
+}
+
+/// Print group help to stdout.
+pub fn print_group_help(path: &str) {
+    if let Some(text) = group_help(path) {
+        print!("{text}");
+    }
+}
+
+/// Print group help to stderr, after a missing-subcommand error.
+pub fn print_group_help_err(path: &str) {
+    if let Some(text) = group_help(path) {
+        eprint!("{text}");
+    }
+}
+
+/// A bare group invocation (`uml4t <group>` or `uml4t <group> -h`), as
+/// `(group path, help flag given)`. `args` excludes the program name.
+pub fn group_invocation(args: &[String]) -> Option<(String, bool)> {
+    let first = args.first()?;
+    if !is_group(first) {
+        return None;
+    }
+    let depth = if first == "network" && args.len() >= 2 && args[1] == "forward" {
+        2
+    } else {
+        1
+    };
+    let rest = &args[depth..];
+    let path = args[..depth].join(" ");
+    if rest.is_empty() {
+        return Some((path, false));
+    }
+    if rest.len() == 1 && (rest[0] == "-h" || rest[0] == "--help") {
+        return Some((path, true));
+    }
+    None
 }
 
 /// One of the `setup` fetch-source flags.
@@ -832,8 +944,77 @@ mod tests {
             let h = help_for(c.canonical);
             assert!(h.starts_with("Usage: uml4t "), "{}: {h}", c.canonical);
         }
-        assert_eq!(help_for("config"), "Usage: uml4t config <subcommand>\nRun `uml4t help config-<subcommand>` for details.\n");
+        assert!(help_for("config").starts_with("Usage: uml4t config <subcommand>\n"));
+        assert!(help_for("config").contains("Run `uml4t help config-<subcommand>` for details.\n"));
         assert_eq!(help_for(""), "Usage: uml4t \n");
+    }
+
+    #[test]
+    fn group_help_lists_subcommands() {
+        for g in [
+            "system", "instance", "config", "profile", "network", "storage", "backend",
+        ] {
+            let h = group_help(g).unwrap_or_else(|| panic!("no group help for {g}"));
+            assert!(
+                h.starts_with(&format!("Usage: uml4t {g} <subcommand>\n")),
+                "{g}: {h}"
+            );
+            // Every public command in the group appears with its argument hint.
+            for c in commands().iter().filter(|c| {
+                c.group == g && !c.canonical.starts_with("__") && c.canonical != g
+            }) {
+                let usage = usage_line(c.canonical);
+                let hint = usage.strip_prefix("Usage: uml4t ").unwrap_or(&usage);
+                let hint = hint.strip_prefix(&format!("{g} ")).unwrap_or(hint);
+                assert!(h.contains(hint), "{g}: missing '{hint}' in\n{h}");
+            }
+        }
+        assert!(group_help("backend")
+            .unwrap()
+            .contains("No subcommands are available in this build."));
+        assert_eq!(group_help("bogus"), None);
+    }
+
+    #[test]
+    fn nested_group_help_lists_subcommands() {
+        let h = group_help("network forward").unwrap();
+        assert!(
+            h.starts_with("Usage: uml4t network forward <subcommand>\n"),
+            "{h}"
+        );
+        assert!(h.contains("add <name> HOST_PORT:GUEST_PORT"), "{h}");
+        assert!(h.contains("list <name>"), "{h}");
+        assert!(h.contains("rm <name> HOST_PORT"), "{h}");
+        assert!(h.contains("add a host-to-guest forward"), "{h}");
+        assert!(!h.contains("inspect"), "{h}");
+        assert_eq!(group_help("network bogus"), None);
+        // help_for knows the nested group too.
+        assert_eq!(help_for("network-forward"), h);
+    }
+
+    #[test]
+    fn group_invocations_are_detected() {
+        let inv = |v: &[&str]| {
+            let v: Vec<String> = v.iter().map(|s| s.to_string()).collect();
+            group_invocation(&v)
+        };
+        assert_eq!(inv(&["network"]), Some(("network".to_string(), false)));
+        assert_eq!(inv(&["network", "-h"]), Some(("network".to_string(), true)));
+        assert_eq!(inv(&["network", "--help"]), Some(("network".to_string(), true)));
+        assert_eq!(inv(&["backend"]), Some(("backend".to_string(), false)));
+        assert_eq!(
+            inv(&["network", "forward"]),
+            Some(("network forward".to_string(), false))
+        );
+        assert_eq!(
+            inv(&["network", "forward", "-h"]),
+            Some(("network forward".to_string(), true))
+        );
+        assert_eq!(inv(&["network", "inspect", "dev"]), None);
+        assert_eq!(inv(&["network", "forward", "add", "dev"]), None);
+        assert_eq!(inv(&["network", "-h", "extra"]), None);
+        assert_eq!(inv(&["create", "dev"]), None);
+        assert_eq!(inv(&[]), None);
     }
 
     #[test]

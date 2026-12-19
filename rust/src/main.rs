@@ -43,7 +43,7 @@ extern "C" fn on_sigint(_: c_int) {
     unsafe { _exit(0) }
 }
 
-const UML4T_VERSION: &str = "2.0.0";
+const UML4T_VERSION: &str = "2.1.0";
 
 type CmdResult = Result<i32, String>;
 
@@ -52,6 +52,18 @@ type CmdResult = Result<i32, String>;
 // ---------------------------------------------------------------------------
 fn usage() {
     cli::print_usage();
+}
+
+/// Missing-argument error: what the subcommand needs plus its usage line,
+/// e.g. "network forward rm needs a host port\nUsage: uml4t network forward rm <name> HOST_PORT".
+fn missing(a: &[String], what: &str) -> String {
+    let shown = a[1].replace('-', " ");
+    let usage = cli::usage_line(&a[1]);
+    if usage.is_empty() {
+        format!("{shown} needs {what}")
+    } else {
+        format!("{shown} needs {what}\n{usage}")
+    }
 }
 
 fn kv(key: &str, value: &str) {
@@ -425,7 +437,7 @@ fn config_interactive_edit(c: &mut Config) -> i32 {
 
 fn cmd_config(store: &Store, a: &[String]) -> CmdResult {
     if a.len() < 3 {
-        return Err("config needs a container name".to_string());
+        return Err(missing(a, "a container name"));
     }
     let canonical = &a[1];
     let sub = &canonical["config-".len()..];
@@ -444,7 +456,7 @@ fn cmd_config(store: &Store, a: &[String]) -> CmdResult {
     }
     if sub == "get" {
         if a.len() < 4 {
-            return Err("config get needs a key".to_string());
+            return Err(missing(a, "a key"));
         }
         match config_get_value(&c, &a[3]) {
             Some(value) => {
@@ -459,7 +471,7 @@ fn cmd_config(store: &Store, a: &[String]) -> CmdResult {
     }
     if sub == "set" {
         if a.len() < 5 {
-            return Err("config set needs a key and a value".to_string());
+            return Err(missing(a, "a key and a value"));
         }
         let restart = match config_set_value(&mut c, &a[3], &a[4]) {
             Ok(r) => r,
@@ -580,7 +592,7 @@ fn cmd_config(store: &Store, a: &[String]) -> CmdResult {
 // ---------------------------------------------------------------------------
 fn cmd_repair(store: &Store, a: &[String]) -> CmdResult {
     if a.len() < 3 {
-        return Err("repair needs a container name".to_string());
+        return Err(missing(a, "a container name"));
     }
     let name = &a[2];
     require_instance(store, name)?;
@@ -792,7 +804,7 @@ fn read_proc_stat(pid: i32, out: &mut ProcStat) -> bool {
 
 fn cmd_stats(store: &Store, a: &[String]) -> CmdResult {
     if a.len() < 3 {
-        return Err("stats needs a container name".to_string());
+        return Err(missing(a, "a container name"));
     }
     let c = store.load(&a[2])?;
     let (live, sup, guest) = runtime::runtime_active(store, &c.name);
@@ -858,7 +870,7 @@ fn cmd_stats(store: &Store, a: &[String]) -> CmdResult {
 // ---------------------------------------------------------------------------
 fn cmd_network(store: &Store, a: &[String]) -> CmdResult {
     if a.len() < 3 {
-        return Err("network needs a container name".to_string());
+        return Err(missing(a, "a container name"));
     }
     let canonical = &a[1];
     let sub = &canonical["network-".len()..];
@@ -900,7 +912,7 @@ fn cmd_network(store: &Store, a: &[String]) -> CmdResult {
 
     if sub == "dns" {
         if a.len() < 4 {
-            return Err("network dns needs at least one server".to_string());
+            return Err(missing(a, "at least one server"));
         }
         c.dns = a[3..].to_vec();
         if dry_run_skip(&format!("update dns of {name}")) {
@@ -916,6 +928,9 @@ fn cmd_network(store: &Store, a: &[String]) -> CmdResult {
     }
 
     if sub == "forward-add" {
+        if a.len() < 4 {
+            return Err(missing(a, "a host port and a guest port"));
+        }
         let mut r = ForwardRule::default();
         if a.len() >= 4 && a[3].contains(':') {
             let parts = util::split(&a[3], ':');
@@ -991,7 +1006,7 @@ fn cmd_network(store: &Store, a: &[String]) -> CmdResult {
 
     if sub == "forward-rm" {
         if a.len() < 4 {
-            return Err("network forward rm needs a host port".to_string());
+            return Err(missing(a, "a host port"));
         }
         let port = atoi(&a[3]);
         let before = c.forwards.len();
@@ -1315,7 +1330,7 @@ fn parse_create(a: &[String]) -> Result<(Config, CreateFlags), String> {
         i += 1;
     }
     if c.name.is_empty() {
-        return Err("create needs a name".to_string());
+        return Err(missing(a, "a name"));
     }
     if c.ssh_port < 0 || (c.ssh_port != 0 && (c.ssh_port < 1024 || c.ssh_port > 65535)) {
         return Err("ssh port must be between 1024 and 65535".to_string());
@@ -1512,7 +1527,7 @@ fn cmd_list(store: &Store, _a: &[String]) -> CmdResult {
 
 fn cmd_info(store: &Store, a: &[String]) -> CmdResult {
     if a.len() < 3 {
-        return Err("info needs a container name".to_string());
+        return Err(missing(a, "a container name"));
     }
     let c = store.load(&a[2])?;
     let (live, sup, guest) = runtime::runtime_active(store, &c.name);
@@ -1608,7 +1623,7 @@ fn cmd_info(store: &Store, a: &[String]) -> CmdResult {
 
 fn cmd_run(store: &Store, a: &[String]) -> CmdResult {
     if a.len() < 3 {
-        return Err("run needs a container name".to_string());
+        return Err(missing(a, "a container name"));
     }
     let mut background = false;
     for x in &a[3..] {
@@ -1659,7 +1674,7 @@ fn cmd_run(store: &Store, a: &[String]) -> CmdResult {
 
 fn cmd_start(store: &Store, a: &[String]) -> CmdResult {
     if a.len() < 3 {
-        return Err("start needs a container name".to_string());
+        return Err(missing(a, "a container name"));
     }
     let c = store.load(&a[2])?;
     if live_instance(store, &c.name) {
@@ -1678,7 +1693,7 @@ fn cmd_start(store: &Store, a: &[String]) -> CmdResult {
 
 fn cmd_stop(store: &Store, a: &[String]) -> CmdResult {
     if a.len() < 3 {
-        return Err("stop needs a container name or --all".to_string());
+        return Err(missing(a, "a container name or --all"));
     }
     if a[2] == "--all" {
         util::banner("stop · all containers");
@@ -1715,7 +1730,7 @@ fn cmd_stop(store: &Store, a: &[String]) -> CmdResult {
 
 fn cmd_restart(store: &Store, a: &[String]) -> CmdResult {
     if a.len() < 3 {
-        return Err("restart needs a container name".to_string());
+        return Err(missing(a, "a container name"));
     }
     let c = store.load(&a[2])?;
     if dry_run_skip(&format!("restart {}", c.name)) {
@@ -1729,7 +1744,7 @@ fn cmd_restart(store: &Store, a: &[String]) -> CmdResult {
 
 fn cmd_console(store: &Store, a: &[String]) -> CmdResult {
     if a.len() < 3 {
-        return Err("console needs a container name".to_string());
+        return Err(missing(a, "a container name"));
     }
     let c = store.load(&a[2])?;
     if !live_instance(store, &c.name) {
@@ -1743,7 +1758,7 @@ fn cmd_console(store: &Store, a: &[String]) -> CmdResult {
 
 fn cmd_ssh(store: &Store, a: &[String]) -> CmdResult {
     if a.len() < 3 {
-        return Err("ssh needs a container name".to_string());
+        return Err(missing(a, "a container name"));
     }
     let c = store.load(&a[2])?;
     if !c.network {
@@ -1803,7 +1818,7 @@ fn cmd_ssh(store: &Store, a: &[String]) -> CmdResult {
 
 fn cmd_exec(store: &Store, a: &[String]) -> CmdResult {
     if a.len() < 4 {
-        return Err("exec needs a container name and a command".to_string());
+        return Err(missing(a, "a container name and a command"));
     }
     let c = store.load(&a[2])?;
     let cmd = a[3..].join(" ");
@@ -1812,7 +1827,7 @@ fn cmd_exec(store: &Store, a: &[String]) -> CmdResult {
 
 fn cmd_x11(store: &Store, a: &[String]) -> CmdResult {
     if a.len() < 3 {
-        return Err("x11 needs a container name".to_string());
+        return Err(missing(a, "a container name"));
     }
     let c = store.load(&a[2])?;
     x11::run(store, &c, &a[3..])
@@ -1820,7 +1835,7 @@ fn cmd_x11(store: &Store, a: &[String]) -> CmdResult {
 
 fn cmd_display(store: &Store, a: &[String]) -> CmdResult {
     if a.len() < 3 {
-        return Err("display needs a container name".to_string());
+        return Err(missing(a, "a container name"));
     }
     let mut stop = false;
     for x in &a[3..] {
@@ -1912,7 +1927,7 @@ fn tail_lines(data: &[u8], n: usize) {
 
 fn cmd_logs(store: &Store, a: &[String]) -> CmdResult {
     if a.len() < 3 {
-        return Err("logs needs a container name".to_string());
+        return Err(missing(a, "a container name"));
     }
     let c = store.load(&a[2])?;
     let mut follow = false;
@@ -1969,7 +1984,7 @@ fn cmd_logs(store: &Store, a: &[String]) -> CmdResult {
 
 fn cmd_rename(store: &Store, a: &[String]) -> CmdResult {
     if a.len() < 4 {
-        return Err("rename needs old and new names".to_string());
+        return Err(missing(a, "old and new names"));
     }
     require_instance(store, &a[2])?;
     let c = store.load(&a[2])?;
@@ -1987,7 +2002,7 @@ fn cmd_rename(store: &Store, a: &[String]) -> CmdResult {
 
 fn cmd_reset(store: &Store, a: &[String]) -> CmdResult {
     if a.len() < 3 {
-        return Err("reset needs a container name".to_string());
+        return Err(missing(a, "a container name"));
     }
     let mut keep_data = false;
     let mut force = false;
@@ -2047,7 +2062,7 @@ fn cmd_reset(store: &Store, a: &[String]) -> CmdResult {
 
 fn cmd_rm(store: &Store, a: &[String]) -> CmdResult {
     if a.len() < 3 {
-        return Err("rm needs a container name".to_string());
+        return Err(missing(a, "a container name"));
     }
     let mut force = false;
     for x in &a[3..] {
@@ -2136,7 +2151,7 @@ fn cmd_profile(store: &Store, a: &[String]) -> CmdResult {
     }
     if sub == "show" {
         if a.len() < 3 {
-            return Err("profile show needs a profile name".to_string());
+            return Err(missing(a, "a profile name"));
         }
         let c = profile_config(store, &a[2])?;
         print!("{}", cfg::serialize(&c));
@@ -2144,7 +2159,7 @@ fn cmd_profile(store: &Store, a: &[String]) -> CmdResult {
     }
     if sub == "save" {
         if a.len() < 4 {
-            return Err("profile save needs an instance and a profile name".to_string());
+            return Err(missing(a, "an instance and a profile name"));
         }
         let mut c = store.load(&a[2])?;
         if dry_run_skip(&format!("save profile {} from {}", a[3], a[2])) {
@@ -2161,7 +2176,7 @@ fn cmd_profile(store: &Store, a: &[String]) -> CmdResult {
     }
     if sub == "apply" {
         if a.len() < 4 {
-            return Err("profile apply needs an instance and a profile name".to_string());
+            return Err(missing(a, "an instance and a profile name"));
         }
         let mut c = store.load(&a[2])?;
         let p = profile_config(store, &a[3])?;
@@ -2193,7 +2208,7 @@ fn cmd_profile(store: &Store, a: &[String]) -> CmdResult {
     }
     if sub == "delete" {
         if a.len() < 3 {
-            return Err("profile delete needs a profile name".to_string());
+            return Err(missing(a, "a profile name"));
         }
         let p = store.profiles_dir.join(format!("{}.ini", a[2]));
         if !p.exists() {
@@ -2381,7 +2396,7 @@ fn cmd_archive(store: &Store, a: &[String]) -> CmdResult {
     let sub = &a[1];
     if sub == "export" {
         if a.len() < 3 {
-            return Err("export needs a container name".to_string());
+            return Err(missing(a, "a container name"));
         }
         let mut out = PathBuf::new();
         if a.len() >= 5 && (a[3] == "-o" || a[3] == "--output") {
@@ -2399,7 +2414,7 @@ fn cmd_archive(store: &Store, a: &[String]) -> CmdResult {
     }
     if sub == "backup" {
         if a.len() < 3 {
-            return Err("backup needs a container name".to_string());
+            return Err(missing(a, "a container name"));
         }
         let out = store
             .root
@@ -2426,7 +2441,7 @@ fn cmd_archive(store: &Store, a: &[String]) -> CmdResult {
         i += 1;
     }
     if (sub == "import" || sub == "restore") && archive.as_os_str().is_empty() {
-        return Err(format!("{sub} needs an archive path"));
+        return Err(missing(a, "an archive path"));
     }
     if sub == "import" || sub == "restore" {
         return import_archive(store, &archive, &override_name, force);
@@ -2481,7 +2496,7 @@ fn cmd_storage(store: &Store, a: &[String]) -> CmdResult {
     }
     if sub == "grow" {
         if a.len() < 4 {
-            return Err("storage grow needs a name and a size".to_string());
+            return Err(missing(a, "a name and a size"));
         }
         let c = store.load(&a[2])?;
         let size = cfg::canonical_size(&a[3], "G");
@@ -2650,17 +2665,30 @@ fn real_main() -> i32 {
             let mut key = a[2].clone();
             if matches!(
                 key.as_str(),
-                "config" | "profile" | "storage" | "backend" | "network"
+                "config" | "profile" | "storage" | "backend" | "network" | "instance" | "system"
             ) {
                 if a.len() >= 4 {
-                    if key == "network" && a[3] == "forward" && a.len() >= 5 {
-                        key = format!("network-forward-{}", a[4]);
+                    if key == "network" && a[3] == "forward" {
+                        if a.len() >= 5 {
+                            key = format!("network-forward-{}", a[4]);
+                        } else {
+                            key = "network-forward".to_string();
+                        }
+                    } else if key == "instance" || key == "system" {
+                        // Their subcommands are top-level commands.
+                        key = a[3].clone();
                     } else {
                         key = format!("{key}-{}", a[3]);
                     }
                 }
             }
-            cli::print_help(&cli::resolve(&key));
+            if key == "network-forward" {
+                cli::print_group_help("network forward");
+            } else if cli::is_group(&key) {
+                cli::print_group_help(&key);
+            } else {
+                cli::print_help(&cli::resolve(&key));
+            }
         } else {
             usage();
         }
@@ -2669,6 +2697,21 @@ fn real_main() -> i32 {
     if cmd == "-v" || cmd == "-V" || cmd == "--version" || cmd == "version" {
         version();
         return 0;
+    }
+
+    // `uml4t <group>` lists its subcommands; `uml4t <group> -h` prints the
+    // same listing and exits successfully. A bare group keeps the historical
+    // non-zero "needs a subcommand" convention (exit 2).
+    if let Some((path, wants_help)) = cli::group_invocation(&a[1..]) {
+        if wants_help {
+            cli::print_group_help(&path);
+            return 0;
+        }
+        cli::print_error(&format!("group '{path}' needs a subcommand"), 2);
+        if !cli::json() {
+            cli::print_group_help_err(&path);
+        }
+        return 2;
     }
 
     let store = match Store::new() {
@@ -2685,7 +2728,10 @@ fn real_main() -> i32 {
     let canonical = a[1].clone();
     if canonical == "completion" {
         if a.len() < 3 {
-            cli::print_error("completion needs bash, zsh or fish", 1);
+            cli::print_error(
+                "completion needs bash, zsh or fish\nUsage: uml4t completion bash|zsh|fish",
+                1,
+            );
             return 1;
         }
         print!("{}", cli::completion(&a[2]));
@@ -2921,6 +2967,76 @@ mod tests {
         c.display_mode = "gpu".to_string();
         store.save(&c).unwrap();
         assert_eq!(cmd_display(&store, &args(&["uml4t", "display", "dev"])), Ok(0));
+        std::fs::remove_dir_all(&store.root).ok();
+    }
+
+    #[test]
+    fn missing_arg_errors_include_usage() {
+        let e = missing(
+            &args(&["uml4t", "network-forward-add"]),
+            "a host port and a guest port",
+        );
+        assert_eq!(
+            e,
+            "network forward add needs a host port and a guest port\n\
+             Usage: uml4t network forward add <name> HOST_PORT:GUEST_PORT"
+        );
+        let e = missing(&args(&["uml4t", "config-get"]), "a key");
+        assert_eq!(
+            e,
+            "config get needs a key\nUsage: uml4t config get <name> <key>"
+        );
+        // Unknown canonicals fall back to a generic usage line.
+        assert_eq!(
+            missing(&args(&["uml4t", "bogus"]), "x"),
+            "bogus needs x\nUsage: uml4t bogus"
+        );
+    }
+
+    #[test]
+    fn leaf_missing_arg_prints_usage() {
+        let store = tmp_store("missing-arg");
+        seed_instance(&store, "dev");
+
+        let e = cmd_network(&store, &args(&["uml4t", "network-forward-rm", "dev"]))
+            .unwrap_err();
+        assert_eq!(
+            e,
+            "network forward rm needs a host port\n\
+             Usage: uml4t network forward rm <name> HOST_PORT"
+        );
+
+        let e = cmd_network(&store, &args(&["uml4t", "network-forward-add", "dev"]))
+            .unwrap_err();
+        assert_eq!(
+            e,
+            "network forward add needs a host port and a guest port\n\
+             Usage: uml4t network forward add <name> HOST_PORT:GUEST_PORT"
+        );
+
+        let e = cmd_config(&store, &args(&["uml4t", "config-get", "dev"])).unwrap_err();
+        assert_eq!(
+            e,
+            "config get needs a key\nUsage: uml4t config get <name> <key>"
+        );
+
+        let e = cmd_storage(&store, &args(&["uml4t", "storage-grow", "dev"])).unwrap_err();
+        assert_eq!(
+            e,
+            "storage grow needs a name and a size\n\
+             Usage: uml4t storage grow <name> <size> [--data]"
+        );
+
+        // Successful subcommands are unchanged.
+        assert_eq!(
+            cmd_network(&store, &args(&["uml4t", "network-forward-list", "dev"])),
+            Ok(0)
+        );
+        assert_eq!(
+            cmd_config(&store, &args(&["uml4t", "config-validate", "dev"])),
+            Ok(0)
+        );
+
         std::fs::remove_dir_all(&store.root).ok();
     }
 

@@ -344,6 +344,47 @@ pub fn plan_bands(
     out
 }
 
+/// Start a PutImage (ZPixmap) request whose image data is `data_padded` bytes
+/// (already padded to a multiple of 4). Returns `None` when the request does
+/// not fit the 16-bit length field and BIG-REQUESTS is unavailable.
+fn put_image_prefix(
+    drawable: u32,
+    gc: u32,
+    depth: u8,
+    dst_x: i16,
+    dst_y: i16,
+    width: u16,
+    height: u16,
+    data_padded: usize,
+    big: bool,
+) -> Option<Vec<u8>> {
+    let units = (PUT_IMAGE_HEADER + data_padded) / 4;
+    let use_big = big && units > u16::MAX as usize;
+    if !use_big && units > u16::MAX as usize {
+        return None;
+    }
+
+    let mut out = Vec::with_capacity(PUT_IMAGE_HEADER + data_padded + if use_big { 4 } else { 0 });
+    out.push(OP_PUT_IMAGE);
+    out.push(Z_PIXMAP);
+    if use_big {
+        out.extend_from_slice(&[0, 0]);
+        out.extend_from_slice(&((units + 1) as u32).to_le_bytes());
+    } else {
+        out.extend_from_slice(&(units as u16).to_le_bytes());
+    }
+    out.extend_from_slice(&drawable.to_le_bytes());
+    out.extend_from_slice(&gc.to_le_bytes());
+    out.extend_from_slice(&width.to_le_bytes());
+    out.extend_from_slice(&height.to_le_bytes());
+    out.extend_from_slice(&dst_x.to_le_bytes());
+    out.extend_from_slice(&dst_y.to_le_bytes());
+    out.push(0); // left pad
+    out.push(depth);
+    out.extend_from_slice(&[0, 0]);
+    Some(out)
+}
+
 /// Encode one PutImage (ZPixmap) request. `pixels` is row-major, `width`
 /// pixels per row, in X11 pixel format (0x00RRGGBB).
 ///
@@ -371,30 +412,19 @@ pub fn encode_put_image(
     }
     let row = row_bytes(width, bpp, scanline_pad);
     let data_padded = (row * height + 3) & !3;
-    let units = (PUT_IMAGE_HEADER + data_padded) / 4;
-    let use_big = big && units > u16::MAX as usize;
-    if !use_big && units > u16::MAX as usize {
+    let Some(mut out) = put_image_prefix(
+        drawable,
+        gc,
+        depth,
+        dst_x,
+        dst_y,
+        width,
+        height as u16,
+        data_padded,
+        big,
+    ) else {
         return Vec::new();
-    }
-
-    let mut out = Vec::with_capacity(PUT_IMAGE_HEADER + data_padded + if use_big { 4 } else { 0 });
-    out.push(OP_PUT_IMAGE);
-    out.push(Z_PIXMAP);
-    if use_big {
-        out.extend_from_slice(&[0, 0]);
-        out.extend_from_slice(&((units + 1) as u32).to_le_bytes());
-    } else {
-        out.extend_from_slice(&(units as u16).to_le_bytes());
-    }
-    out.extend_from_slice(&drawable.to_le_bytes());
-    out.extend_from_slice(&gc.to_le_bytes());
-    out.extend_from_slice(&width.to_le_bytes());
-    out.extend_from_slice(&(height as u16).to_le_bytes());
-    out.extend_from_slice(&dst_x.to_le_bytes());
-    out.extend_from_slice(&dst_y.to_le_bytes());
-    out.push(0); // left pad
-    out.push(depth);
-    out.extend_from_slice(&[0, 0]);
+    };
 
     let bytes_per_pixel = ((bpp as usize) + 7) / 8;
     for row_i in 0..height {
@@ -404,6 +434,84 @@ pub fn encode_put_image(
             out.extend_from_slice(&le[..bytes_per_pixel.min(4)]);
         }
         while out.len() - start < row {
+            out.push(0);
+        }
+    }
+    while out.len() % 4 != 0 {
+        out.push(0);
+    }
+    out
+}
+
+/// Encode one PutImage (ZPixmap) request from BGRA rows: the 32-bpp fast path
+/// of [`encode_put_image`], which would otherwise turn every pixel into a
+/// 0x00RRGGBB `u32` and expand it back to little-endian bytes.
+///
+/// `bgra` starts at the first row; rows are `stride` bytes apart and only the
+/// first `width * 4` bytes of each are read. The X/alpha byte is written as 0,
+/// exactly like the generic path, so the request bytes are identical for
+/// every input (X ignores that byte for depth 24/32 visuals anyway).
+pub fn encode_put_image_bgra(
+    drawable: u32,
+    gc: u32,
+    depth: u8,
+    bpp: u8,
+    scanline_pad: u8,
+    dst_x: i16,
+    dst_y: i16,
+    width: u16,
+    height: u16,
+    bgra: &[u8],
+    stride: usize,
+    big: bool,
+) -> Vec<u8> {
+    if width == 0 || height == 0 || bpp != 32 {
+        return Vec::new();
+    }
+    // Validate the input before sizing the request: huge dimensions with a
+    // tiny slice must not trigger a giant allocation in put_image_prefix.
+    let px_bytes = width as usize * 4;
+    let needed = match (height as usize - 1)
+        .checked_mul(stride)
+        .and_then(|n| n.checked_add(px_bytes))
+    {
+        Some(n) => n,
+        None => return Vec::new(),
+    };
+    if bgra.len() < needed {
+        return Vec::new();
+    }
+    let row = row_bytes(width, bpp, scanline_pad);
+    let data_padded = (row * height as usize + 3) & !3;
+    let Some(mut out) = put_image_prefix(
+        drawable,
+        gc,
+        depth,
+        dst_x,
+        dst_y,
+        width,
+        height,
+        data_padded,
+        big,
+    ) else {
+        return Vec::new();
+    };
+    for row_i in 0..height as usize {
+        let start = row_i * stride;
+        let end = match start.checked_add(px_bytes) {
+            Some(end) => end,
+            None => return Vec::new(),
+        };
+        let Some(src) = bgra.get(start..end) else {
+            return Vec::new();
+        };
+        let out_start = out.len();
+        out.extend_from_slice(src);
+        // The generic path encodes 0x00RRGGBB, i.e. a zero X/alpha byte.
+        for px in out[out_start..].chunks_exact_mut(4) {
+            px[3] = 0;
+        }
+        while out.len() - out_start < row {
             out.push(0);
         }
     }
@@ -1069,31 +1177,52 @@ impl Window {
         for (band_y, rows) in
             plan_bands(rw, rh, self.bpp, self.scanline_pad, self.max_request_bytes)
         {
-            let mut px = Vec::with_capacity(rw as usize * rows as usize);
-            for row in 0..rows as usize {
-                let start = (band_y as usize + row) * stride;
-                for col in 0..rw as usize {
-                    let o = start + col * 4;
-                    let b = pixels[o] as u32;
-                    let g = pixels[o + 1] as u32;
-                    let r = pixels[o + 2] as u32;
-                    px.push((r << 16) | (g << 8) | b);
-                }
-            }
             let dy = (y0 + band_y).min(i16::MAX as u16) as i16;
             let dx = x0.min(i16::MAX as u16) as i16;
-            let req = encode_put_image(
-                self.window,
-                self.gc,
-                self.depth,
-                self.bpp,
-                self.scanline_pad,
-                dx,
-                dy,
-                rw,
-                &px,
-                self.big,
-            );
+            let req = if self.bpp == 32 {
+                // The 32-bpp PutImage payload is the BGRA input itself (with
+                // the ignored X/alpha byte zeroed), so skip the u32
+                // intermediate and the per-pixel encoding loop.
+                let offset = band_y as usize * stride;
+                encode_put_image_bgra(
+                    self.window,
+                    self.gc,
+                    self.depth,
+                    self.bpp,
+                    self.scanline_pad,
+                    dx,
+                    dy,
+                    rw,
+                    rows,
+                    pixels.get(offset..).unwrap_or(&[]),
+                    stride,
+                    self.big,
+                )
+            } else {
+                let mut px = Vec::with_capacity(rw as usize * rows as usize);
+                for row in 0..rows as usize {
+                    let start = (band_y as usize + row) * stride;
+                    for col in 0..rw as usize {
+                        let o = start + col * 4;
+                        let b = pixels[o] as u32;
+                        let g = pixels[o + 1] as u32;
+                        let r = pixels[o + 2] as u32;
+                        px.push((r << 16) | (g << 8) | b);
+                    }
+                }
+                encode_put_image(
+                    self.window,
+                    self.gc,
+                    self.depth,
+                    self.bpp,
+                    self.scanline_pad,
+                    dx,
+                    dy,
+                    rw,
+                    &px,
+                    self.big,
+                )
+            };
             if req.is_empty() {
                 return Err("cannot encode PutImage request".to_string());
             }
@@ -1782,6 +1911,160 @@ mod tests {
         assert_eq!(plan_bands(640, 3, 32, 32, 100), vec![(0, 1), (1, 1), (2, 1)]);
         assert!(plan_bands(640, 0, 32, 32, DEFAULT_MAX_REQUEST).is_empty());
         assert!(plan_bands(0, 10, 32, 32, DEFAULT_MAX_REQUEST).is_empty());
+    }
+
+    /// Deterministic pseudo-random BGRA bytes, including non-zero alpha, so
+    /// the fast path really has to reproduce the generic path's zeroed
+    /// X/alpha byte.
+    fn bgra_frame(width: u16, height: u16, seed: u32) -> Vec<u8> {
+        let mut out = Vec::with_capacity(width as usize * height as usize * 4);
+        let mut s = seed | 1;
+        for _ in 0..width as usize * height as usize * 4 {
+            s = s.wrapping_mul(1664525).wrapping_add(1013904223);
+            out.push((s >> 24) as u8);
+        }
+        out
+    }
+
+    /// The pre-optimization 32-bpp path: BGRA -> 0x00RRGGBB pixels, then the
+    /// generic PutImage encoder.
+    fn encode_generic_bgra(
+        drawable: u32,
+        gc: u32,
+        depth: u8,
+        scanline_pad: u8,
+        dst_x: i16,
+        dst_y: i16,
+        width: u16,
+        height: u16,
+        bgra: &[u8],
+        stride: usize,
+        big: bool,
+    ) -> Vec<u8> {
+        let mut px = Vec::with_capacity(width as usize * height as usize);
+        for row in 0..height as usize {
+            for col in 0..width as usize {
+                let o = row * stride + col * 4;
+                let b = bgra[o] as u32;
+                let g = bgra[o + 1] as u32;
+                let r = bgra[o + 2] as u32;
+                px.push((r << 16) | (g << 8) | b);
+            }
+        }
+        encode_put_image(drawable, gc, depth, 32, scanline_pad, dst_x, dst_y, width, &px, big)
+    }
+
+    #[test]
+    fn bgra_fast_path_matches_generic_path() {
+        for (w, h) in [(640u16, 480u16), (1280, 720), (1280, 1024), (641, 481)] {
+            let stride = w as usize * 4;
+            let frame = bgra_frame(w, h, u32::from(w) * 7 + u32::from(h));
+            // Every band the presenter would send, without BIG-REQUESTS.
+            let bands = plan_bands(w, h, 32, 32, DEFAULT_MAX_REQUEST);
+            assert!(!bands.is_empty());
+            for (band_y, rows) in bands {
+                let src = &frame[band_y as usize * stride..];
+                let fast = encode_put_image_bgra(
+                    0x11, 0x22, 24, 32, 32, 3, 4, w, rows, src, stride, false,
+                );
+                let generic =
+                    encode_generic_bgra(0x11, 0x22, 24, 32, 3, 4, w, rows, src, stride, false);
+                assert_eq!(fast, generic, "{w}x{h} band {band_y}+{rows}");
+                assert!(!fast.is_empty());
+            }
+            // The whole frame with BIG-REQUESTS.
+            let fast = encode_put_image_bgra(
+                0x11, 0x22, 24, 32, 32, 3, 4, w, h, &frame, stride, true,
+            );
+            let generic =
+                encode_generic_bgra(0x11, 0x22, 24, 32, 3, 4, w, h, &frame, stride, true);
+            assert_eq!(fast, generic, "{w}x{h} whole frame");
+            assert!(!fast.is_empty());
+        }
+
+        // Odd width with a 64-bit scanline pad exercises row padding.
+        let (w, h) = (641u16, 3u16);
+        let frame = bgra_frame(w, h, 99);
+        let stride = w as usize * 4;
+        let fast = encode_put_image_bgra(1, 2, 24, 32, 64, 0, 0, w, h, &frame, stride, false);
+        let generic = encode_generic_bgra(1, 2, 24, 64, 0, 0, w, h, &frame, stride, false);
+        assert_eq!(fast, generic);
+    }
+
+    #[test]
+    fn bgra_fast_path_partial_rectangle() {
+        // A rect that starts inside a larger frame: rows come from the frame
+        // stride, not from the rectangle width.
+        let (fw, fh) = (800u16, 600u16);
+        let frame = bgra_frame(fw, fh, 1234);
+        let stride = fw as usize * 4;
+        let (x, y, w, h) = (37u16, 21u16, 300u16, 200u16);
+        let src = &frame[y as usize * stride..];
+        let fast =
+            encode_put_image_bgra(9, 8, 24, 32, 32, x as i16, y as i16, w, h, src, stride, false);
+        let generic =
+            encode_generic_bgra(9, 8, 24, 32, x as i16, y as i16, w, h, src, stride, false);
+        assert_eq!(fast, generic);
+        assert!(!fast.is_empty());
+    }
+
+    #[test]
+    fn bgra_fast_path_rejects_short_input_before_allocating() {
+        // 65535x65535 would size the request at ~16 GiB; with only 4 bytes of
+        // input the slice is rejected up front instead of attempting the
+        // allocation (which aborts on constrained targets).
+        let out = encode_put_image_bgra(
+            0x11,
+            0x22,
+            24,
+            32,
+            32,
+            0,
+            0,
+            65535,
+            65535,
+            &[0u8; 4],
+            65535 * 4,
+            true,
+        );
+        assert!(out.is_empty());
+    }
+
+    /// Debug-profile indicative timing of the 32-bpp PutImage encoding for a
+    /// 1280x1024 frame: generic path (BGRA -> u32 -> bytes) versus the direct
+    /// BGRA row encoder. Run with
+    /// `cargo test -- --ignored --nocapture presenter_32bpp_timing`.
+    #[test]
+    #[ignore]
+    fn presenter_32bpp_timing() {
+        let (w, h) = (1280u16, 1024u16);
+        let stride = w as usize * 4;
+        let frame = bgra_frame(w, h, 42);
+        let reps = 5u32;
+
+        let t = Instant::now();
+        for _ in 0..reps {
+            let req =
+                encode_generic_bgra(0x11, 0x22, 24, 32, 0, 0, w, h, &frame, stride, true);
+            assert_eq!(req.len(), PUT_IMAGE_HEADER + w as usize * h as usize * 4 + 4);
+        }
+        let old = t.elapsed() / reps;
+
+        let t = Instant::now();
+        for _ in 0..reps {
+            let req =
+                encode_put_image_bgra(0x11, 0x22, 24, 32, 32, 0, 0, w, h, &frame, stride, true);
+            assert_eq!(req.len(), PUT_IMAGE_HEADER + w as usize * h as usize * 4 + 4);
+        }
+        let new = t.elapsed() / reps;
+
+        println!("1280x1024 32-bpp PutImage encode (debug profile, indicative):");
+        println!("  generic path (BGRA -> u32 -> bytes): {old:?}");
+        println!("  fast path (BGRA rows direct):       {new:?}");
+        println!(
+            "  speedup: {:.2}x",
+            old.as_secs_f64() / new.as_secs_f64().max(f64::MIN_POSITIVE)
+        );
     }
 
     #[test]

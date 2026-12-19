@@ -2,7 +2,7 @@
 //! Faithful port of arm64/src/runtime.cpp (poll-based, single-threaded).
 
 use std::ffi::{c_char, c_int, c_short, c_ulong, c_void, CString, OsString};
-use std::io::{IsTerminal, Write};
+use std::io::{IsTerminal, Read, Seek, SeekFrom, Write};
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -15,6 +15,12 @@ use crate::util::{self, info, ok, warn};
 
 const LOG_ROTATE: u64 = 8 * 1024 * 1024;
 const DONE_PREFIX: &[u8] = b"__UML4T_DONE_";
+
+/// Supervisor -> EXEC client message when the exec deadline expires. The
+/// supervisor closes the socket right after writing it, so the client must
+/// recognize it on the stream: EOF alone cannot tell a timeout from a
+/// completed command, and a timeout must not be reported as success.
+const EXEC_TIMEOUT_MSG: &[u8] = b"\n[uml4t: exec timed out]\n";
 
 const STDIN_FILENO: c_int = 0;
 const STDOUT_FILENO: c_int = 1;
@@ -523,6 +529,11 @@ struct Client {
     fd: c_int,
     hs: Vec<u8>,
     acc: Vec<u8>,
+    /// Exec only: how much of `acc` the done-marker scan has covered. Bytes
+    /// before this cursor cannot start a marker any more (see
+    /// `DONE_SCAN_OVERLAP`), so each console chunk is scanned once instead of
+    /// rescanning the whole accumulator.
+    scanned: usize,
     deadline: Instant,
 }
 
@@ -533,6 +544,7 @@ impl Client {
             fd,
             hs: Vec::new(),
             acc: Vec::new(),
+            scanned: 0,
             deadline: Instant::now(),
         }
     }
@@ -622,11 +634,42 @@ fn find_done_marker(s: &[u8]) -> Option<(usize, usize)> {
         while i < s.len() && s[i].is_ascii_digit() {
             i += 1;
         }
-        if i > d0 && i + 2 <= s.len() && s[i] == b'_' && s[i + 1] == b'_' {
+        // A pid is a 32-bit int: a longer digit run is a forged/coincidental
+        // prefix, not a marker. DONE_SCAN_OVERLAP relies on this bound.
+        if i > d0
+            && i - d0 <= DONE_MAX_PID_DIGITS
+            && i + 2 <= s.len()
+            && s[i] == b'_'
+            && s[i + 1] == b'_'
+        {
             return Some((p, i + 2));
         }
         pos = p + pre.len();
     }
+    None
+}
+
+/// Maximum digits of a shell `$$` pid (pid_t is a 32-bit signed int).
+const DONE_MAX_PID_DIGITS: usize = 10;
+
+/// Bytes kept in front of the cursor between scans: the longest prefix of a
+/// done marker that can still be completed by a later console chunk (marker
+/// prefix + pid digits + one trailing `_`), rounded up by one byte.
+const DONE_SCAN_OVERLAP: usize = DONE_PREFIX.len() + DONE_MAX_PID_DIGITS + 2;
+
+/// Incremental form of [`find_done_marker`] for the exec accumulator.
+///
+/// `scanned` is the first byte that may still start a marker; after a failed
+/// search it advances to the end of `acc`, keeping [`DONE_SCAN_OVERLAP`] bytes
+/// of overlap so a marker split across console chunks is still recognized.
+/// The returned indices are absolute positions in `acc`, and the first valid
+/// marker is the same one a full rescan would find.
+fn scan_done_marker(acc: &[u8], scanned: &mut usize) -> Option<(usize, usize)> {
+    let from = (*scanned).min(acc.len());
+    if let Some((start, end)) = find_done_marker(&acc[from..]) {
+        return Some((from + start, from + end));
+    }
+    *scanned = acc.len().saturating_sub(DONE_SCAN_OVERLAP);
     None
 }
 
@@ -1111,7 +1154,8 @@ impl<'a> Supervisor<'a> {
                             continue;
                         }
                         self.clients[i].acc.extend_from_slice(chunk);
-                        if let Some((start, _end)) = find_done_marker(&self.clients[i].acc) {
+                        let c = &mut self.clients[i];
+                        if let Some((start, _end)) = scan_done_marker(&c.acc, &mut c.scanned) {
                             let out = self.clients[i].acc[..start].to_vec();
                             let fd = self.clients[i].fd;
                             write_all(fd, &out);
@@ -1208,6 +1252,7 @@ impl<'a> Supervisor<'a> {
             }
             self.exec_busy = true;
             self.clients[idx].mode = ClientMode::Exec;
+            self.clients[idx].scanned = 0;
             self.clients[idx].deadline = Instant::now() + Duration::from_secs(60);
         } else if line == b"STOP" {
             write_all(fd, b"ok\n");
@@ -1287,6 +1332,18 @@ impl<'a> Supervisor<'a> {
         }
     }
 
+    /// Close a client's fd, releasing the exec slot if it was the Exec client.
+    /// The timeout loop and the done-marker scan only see clients with an open
+    /// fd, so a disconnected Exec client must clear `exec_busy` here or the
+    /// supervisor would answer "busy" forever.
+    fn close_client(&mut self, idx: usize) {
+        close_fd(self.clients[idx].fd);
+        self.clients[idx].fd = -1;
+        if self.clients[idx].mode == ClientMode::Exec {
+            self.exec_busy = false;
+        }
+    }
+
     fn client_event(&mut self, idx: usize, revents: c_short) {
         if self.clients[idx].fd < 0 || revents & (POLLIN | POLLHUP | POLLERR) == 0 {
             return;
@@ -1317,8 +1374,7 @@ impl<'a> Supervisor<'a> {
                     }
                 }
             } else if n == 0 {
-                close_fd(fd);
-                self.clients[idx].fd = -1;
+                self.close_client(idx);
                 return;
             } else {
                 let e = errno();
@@ -1328,8 +1384,7 @@ impl<'a> Supervisor<'a> {
                 if e == EAGAIN {
                     return;
                 }
-                close_fd(fd);
-                self.clients[idx].fd = -1;
+                self.close_client(idx);
                 return;
             }
         }
@@ -1405,7 +1460,7 @@ impl<'a> Supervisor<'a> {
             }
             for c in self.clients.iter_mut() {
                 if c.fd >= 0 && c.mode == ClientMode::Exec && now > c.deadline {
-                    write_all(c.fd, b"\n[uml4t: exec timed out]\n");
+                    write_all(c.fd, EXEC_TIMEOUT_MSG);
                     close_fd(c.fd);
                     c.fd = -1;
                     self.exec_busy = false;
@@ -1630,18 +1685,53 @@ fn contains(hay: &[u8], needle: &[u8]) -> bool {
     !needle.is_empty() && hay.windows(needle.len()).any(|w| w == needle)
 }
 
+/// Boot markers found in a slice of fresh console output.
+fn boot_markers(fresh: &[u8]) -> (bool, bool) {
+    (
+        contains(fresh, b"default login:"),
+        contains(fresh, b"Kernel panic"),
+    )
+}
+
 /// Fresh console bytes after `offset`, plus the boot markers found in them.
+#[cfg(test)]
 fn boot_scan(data: &[u8], offset: u64) -> Option<(&[u8], bool, bool)> {
     if data.len() as u64 > offset {
         let fresh = &data[offset as usize..];
-        Some((
-            fresh,
-            contains(fresh, b"default login:"),
-            contains(fresh, b"Kernel panic"),
-        ))
+        let (ready, panic) = boot_markers(fresh);
+        Some((fresh, ready, panic))
     } else {
         None
     }
+}
+
+/// Read console-log bytes written after `offset`. The file is reopened every
+/// call so log rotation is picked up; if it shrank below `offset` (truncated
+/// or replaced), the offset is reset to 0 and the new contents are returned.
+/// Read errors yield no data and leave `offset` untouched.
+fn read_log_since(path: &Path, offset: &mut u64) -> Vec<u8> {
+    let mut file = match std::fs::File::open(path) {
+        Ok(f) => f,
+        Err(_) => return Vec::new(),
+    };
+    let len = match file.metadata() {
+        Ok(m) => m.len(),
+        Err(_) => return Vec::new(),
+    };
+    if len < *offset {
+        *offset = 0;
+    }
+    if len <= *offset {
+        return Vec::new();
+    }
+    if file.seek(SeekFrom::Start(*offset)).is_err() {
+        return Vec::new();
+    }
+    let mut data = Vec::new();
+    if file.read_to_end(&mut data).is_err() {
+        return Vec::new();
+    }
+    data
 }
 
 /// Stream new console output (the UML kernel boot log) until the guest banner
@@ -1652,14 +1742,15 @@ pub fn stream_boot_log(rp: &RuntimePaths, mut offset: u64, seconds: i32) -> bool
     let mut panic = false;
     let deadline = Instant::now() + Duration::from_secs(seconds.max(0) as u64);
     while Instant::now() < deadline {
-        let data = std::fs::read(&rp.logfile).unwrap_or_default();
-        if let Some((fresh, is_ready, is_panic)) = boot_scan(&data, offset) {
-            // Only inspect bytes written by this boot; the logfile is appended
-            // across restarts and may contain an older panic/login prompt.
+        // Only read bytes written since the last tick; the logfile is appended
+        // across restarts and may contain an older panic/login prompt.
+        let data = read_log_since(&rp.logfile, &mut offset);
+        if !data.is_empty() {
+            let (is_ready, is_panic) = boot_markers(&data);
             let mut out = std::io::stdout();
-            let _ = out.write_all(fresh);
+            let _ = out.write_all(&data);
             let _ = out.flush();
-            offset = data.len() as u64;
+            offset += data.len() as u64;
             if is_ready {
                 ready = true;
                 break;
@@ -2072,6 +2163,41 @@ pub fn attach_console(store: &Store, cfg: &Config) -> i32 {
     0
 }
 
+/// Recognizes [`EXEC_TIMEOUT_MSG`] in the EXEC client's stream. Only the
+/// last `EXEC_TIMEOUT_MSG.len() - 1` bytes are kept between reads, so a
+/// message split across chunks is still found without buffering the output.
+#[derive(Default)]
+struct ExecTimeoutScan {
+    tail: Vec<u8>,
+    seen: bool,
+}
+
+impl ExecTimeoutScan {
+    fn feed(&mut self, chunk: &[u8]) {
+        if self.seen {
+            return;
+        }
+        self.tail.extend_from_slice(chunk);
+        if self
+            .tail
+            .windows(EXEC_TIMEOUT_MSG.len())
+            .any(|w| w == EXEC_TIMEOUT_MSG)
+        {
+            self.seen = true;
+            self.tail.clear();
+            return;
+        }
+        let keep = EXEC_TIMEOUT_MSG.len() - 1;
+        if self.tail.len() > keep {
+            self.tail.drain(..self.tail.len() - keep);
+        }
+    }
+
+    fn timed_out(&self) -> bool {
+        self.seen
+    }
+}
+
 pub fn exec_in(store: &Store, cfg: &Config, command: &str) -> i32 {
     let rp = runtime_paths(store, &cfg.name);
     if !runtime_active(store, &cfg.name).0 {
@@ -2089,6 +2215,7 @@ pub fn exec_in(store: &Store, cfg: &Config, command: &str) -> i32 {
         return 1;
     }
     let deadline = Instant::now() + Duration::from_secs(70);
+    let mut timeout_scan = ExecTimeoutScan::default();
     while Instant::now() < deadline {
         let mut p = PollFd {
             fd,
@@ -2102,11 +2229,16 @@ pub fn exec_in(store: &Store, cfg: &Config, command: &str) -> i32 {
         let mut buf = [0u8; 4096];
         let n = read_fd(fd, &mut buf);
         if n > 0 {
-            write_all(STDOUT_FILENO, &buf[..n as usize]);
+            let chunk = &buf[..n as usize];
+            write_all(STDOUT_FILENO, chunk);
+            timeout_scan.feed(chunk);
         } else {
             if n == 0 {
                 close_fd(fd);
-                return 0;
+                // The supervisor closes the socket after both a completed
+                // command and an exec timeout; the timeout message is the
+                // only way to tell them apart.
+                return if timeout_scan.timed_out() { 1 } else { 0 };
             }
             break;
         }
@@ -2220,6 +2352,104 @@ mod tests {
     }
 
     #[test]
+    fn done_marker_split_across_chunks() {
+        // The marker is split at every interesting point: inside the prefix,
+        // between prefix and pid, inside the pid, and inside the trailing "__".
+        let chunks: [&[u8]; 6] = [
+            b"line1\n",
+            b"__UML4",
+            b"T_DONE_1",
+            b"23_",
+            b"_",
+            b"\ntail",
+        ];
+        let mut acc: Vec<u8> = Vec::new();
+        let mut scanned = 0usize;
+        for (i, chunk) in chunks.iter().enumerate() {
+            acc.extend_from_slice(chunk);
+            let found = scan_done_marker(&acc, &mut scanned);
+            if i < 4 {
+                assert_eq!(found, None, "chunk {i}");
+            } else {
+                let (start, end) = found.expect("marker split across chunks was lost");
+                assert_eq!(&acc[..start], b"line1\n");
+                assert_eq!(&acc[start..end], b"__UML4T_DONE_123__");
+            }
+        }
+    }
+
+    #[test]
+    fn incremental_done_scan_matches_full_scan() {
+        // Every byte of this stream is fed separately: the incremental scan
+        // must agree with a full rescan at each step (bogus prefix, digits and
+        // the final valid marker all straddle chunk boundaries).
+        let data = b"xx__UML4T_DONE_x__ __UML4T_DONE_123__ yy __UML4T_DONE_4";
+        let mut acc: Vec<u8> = Vec::new();
+        let mut scanned = 0usize;
+        for &b in data {
+            acc.push(b);
+            let inc = scan_done_marker(&acc, &mut scanned);
+            assert_eq!(
+                inc,
+                find_done_marker(&acc),
+                "diverged at {:?}",
+                String::from_utf8_lossy(&acc)
+            );
+        }
+
+        // A forged marker with more pid digits than a pid can have is
+        // rejected, and the incremental cursor must not lose the valid marker
+        // that follows it. Fed in two chunks: prefix+digits, then the rest.
+        let mut acc: Vec<u8> = Vec::new();
+        let mut scanned = 0usize;
+        for chunk in [
+            &b"__UML4T_DONE_1234567890123"[..],
+            b"__ __UML4T_DONE_7__",
+        ] {
+            acc.extend_from_slice(chunk);
+            assert_eq!(
+                scan_done_marker(&acc, &mut scanned),
+                find_done_marker(&acc),
+                "diverged at {:?}",
+                String::from_utf8_lossy(&acc)
+            );
+        }
+        assert_eq!(find_done_marker(&acc), Some((29, 45)));
+    }
+
+    #[test]
+    fn exec_scan_large_buffer_stays_incremental() {
+        // Feed 1 MiB in 8 KiB chunks (the PTY read size) and count how many
+        // bytes are handed to the scan: each byte is examined once plus a
+        // bounded overlap per chunk, not the O(n^2) full rescan.
+        let mut acc: Vec<u8> = Vec::new();
+        let mut scanned = 0usize;
+        let mut examined = 0usize;
+        for _ in 0..128 {
+            acc.extend_from_slice(&[b'x'; 8192]);
+            let from = scanned;
+            assert_eq!(scan_done_marker(&acc, &mut scanned), None);
+            examined += acc.len() - from;
+        }
+        assert!(
+            examined <= acc.len() + 128 * DONE_SCAN_OVERLAP,
+            "examined {examined} bytes for a {} byte buffer",
+            acc.len()
+        );
+
+        // A marker split across the next two chunks is still found at its
+        // absolute position.
+        let marker = b"__UML4T_DONE_777__";
+        let (a, b) = marker.split_at(5);
+        acc.extend_from_slice(a);
+        assert_eq!(scan_done_marker(&acc, &mut scanned), None);
+        acc.extend_from_slice(b);
+        let (start, end) = scan_done_marker(&acc, &mut scanned).unwrap();
+        assert_eq!(start, 128 * 8192);
+        assert_eq!(&acc[start..end], marker);
+    }
+
+    #[test]
     fn gvproxy_yaml_matches_reference_layout() {
         let store = Store::from_root(PathBuf::from("/tmp/u4t-yaml"));
         let mut cfg = Config::default();
@@ -2309,6 +2539,49 @@ mod tests {
         )
         .unwrap();
         assert!(!stream_boot_log(&rp, offset, 5));
+        let _ = std::fs::remove_dir_all(&store.root);
+    }
+
+    #[test]
+    fn read_log_since_reads_tail_and_handles_truncation() {
+        let dir = std::env::temp_dir().join(format!("uml4t-logsince-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let log = dir.join("console.log");
+        std::fs::write(&log, b"0123456789").unwrap();
+
+        let mut offset = 4u64;
+        let tail = read_log_since(&log, &mut offset);
+        assert_eq!(tail.as_slice(), b"456789");
+        assert_eq!(offset, 4, "the caller advances the offset");
+        offset += tail.len() as u64;
+        // Nothing new: no bytes are returned (and none are re-read).
+        assert!(read_log_since(&log, &mut offset).is_empty());
+
+        // Truncated below the offset: restart from 0.
+        std::fs::write(&log, b"abc").unwrap();
+        let mut offset = 9u64;
+        assert_eq!(read_log_since(&log, &mut offset).as_slice(), b"abc");
+        assert_eq!(offset, 0);
+
+        // Missing file: no data, offset untouched.
+        let mut offset = 3u64;
+        assert!(read_log_since(&dir.join("missing.log"), &mut offset).is_empty());
+        assert_eq!(offset, 3);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn stream_boot_log_resets_offset_after_truncation() {
+        let store = tmp_store("bootlog-trunc");
+        let rp = runtime_paths(&store, "dev");
+        std::fs::create_dir_all(rp.logfile.parent().unwrap()).unwrap();
+        std::fs::write(&rp.logfile, vec![b'x'; 4096]).unwrap();
+        let offset = util::file_size(&rp.logfile);
+        // The log was rotated/truncated: the old offset is past EOF now, and
+        // the marker in the new (shorter) contents must still be seen.
+        std::fs::write(&rp.logfile, b"default login: root\n").unwrap();
+        assert!(stream_boot_log(&rp, offset, 5));
         let _ = std::fs::remove_dir_all(&store.root);
     }
 
@@ -2500,6 +2773,103 @@ mod tests {
             "err empty or guest not ready\n"
         );
         let _ = std::fs::remove_dir_all(&store.root);
+    }
+
+    #[test]
+    fn exec_client_disconnect_clears_busy() {
+        let store = tmp_store("execdisc");
+        let mut sup = test_supervisor(&store, "dev");
+        let (master_r, master_w) = pipe_pair();
+        sup.master = master_w;
+        let (client, peer) = UnixStream::pair().unwrap();
+        sup.clients.push(Client::new(client.into_raw_fd()));
+        sup.handle_command(0, b"EXEC true");
+        assert!(sup.exec_busy);
+        assert_eq!(sup.clients[0].mode, ClientMode::Exec);
+        // The Exec client goes away before the done marker arrives. Once its
+        // fd is closed the timeout loop can no longer see it, so the busy flag
+        // must be released on the close path or the supervisor stays "busy"
+        // forever.
+        drop(peer);
+        sup.client_event(0, POLLIN);
+        assert!(!sup.exec_busy);
+        assert!(sup.clients[0].fd < 0);
+        sup.clients.retain(|c| c.fd >= 0);
+        assert!(sup.clients.is_empty());
+        unsafe {
+            ffi::close(master_r);
+        }
+        let _ = std::fs::remove_dir_all(&store.root);
+    }
+
+    #[test]
+    fn exec_timeout_scan_detects_marker_across_chunks() {
+        // The marker can be split at any point between two socket reads.
+        for split in 0..=EXEC_TIMEOUT_MSG.len() {
+            let mut scan = ExecTimeoutScan::default();
+            scan.feed(&EXEC_TIMEOUT_MSG[..split]);
+            scan.feed(&EXEC_TIMEOUT_MSG[split..]);
+            assert!(scan.timed_out(), "split at {split}");
+        }
+        // Ordinary output alone is not a timeout.
+        let mut scan = ExecTimeoutScan::default();
+        scan.feed(b"login: ");
+        assert!(!scan.timed_out());
+    }
+
+    #[test]
+    fn exec_timeout_scan_ignores_other_messages() {
+        let mut scan = ExecTimeoutScan::default();
+        scan.feed(b"hi\n[uml4t: output limit reached]\n");
+        assert!(!scan.timed_out());
+        // A truncated marker followed by unrelated bytes is not a match.
+        scan.feed(b"[uml4t: exec tim");
+        scan.feed(b"XX not a timeout\n");
+        assert!(!scan.timed_out());
+    }
+
+    /// Run `exec_in` against a fake supervisor that writes `payload` and then
+    /// hangs up, and return the CLI exit code.
+    fn exec_exit_code(payload: &[u8]) -> i32 {
+        let store = tmp_store("exec-exit");
+        let rp = runtime_paths(&store, "dev");
+        std::fs::create_dir_all(&rp.dir).unwrap();
+        let listener = std::os::unix::net::UnixListener::bind(&rp.sock).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        std::fs::write(&rp.pidfile, format!("{}\n", std::process::id())).unwrap();
+        let payload = payload.to_vec();
+        let server = std::thread::spawn(move || {
+            // Bounded accept: never hang the suite if the client bails out.
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while Instant::now() < deadline {
+                match listener.accept() {
+                    Ok((mut conn, _)) => {
+                        let mut req = [0u8; 256];
+                        let _ = conn.read(&mut req);
+                        conn.write_all(&payload).unwrap();
+                        return;
+                    }
+                    Err(_) => std::thread::sleep(Duration::from_millis(10)),
+                }
+            }
+        });
+        let mut cfg = Config::default();
+        cfg.name = "dev".to_string();
+        let rc = exec_in(&store, &cfg, "true");
+        server.join().unwrap();
+        let _ = std::fs::remove_dir_all(&store.root);
+        rc
+    }
+
+    #[test]
+    fn exec_exit_status_reports_timeout() {
+        // Timeout: the supervisor writes the marker and hangs up, so the
+        // command never ran and the CLI must not exit 0.
+        assert_eq!(exec_exit_code(EXEC_TIMEOUT_MSG), 1);
+        // Completed command (EOF with no marker) is still a success.
+        assert_eq!(exec_exit_code(b""), 0);
+        // The output-limit path keeps its existing success status.
+        assert_eq!(exec_exit_code(b"[uml4t: output limit reached]\n"), 0);
     }
 
     #[test]
