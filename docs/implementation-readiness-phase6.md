@@ -306,13 +306,24 @@ Disposable instance `p6test` (384M, 1 vCPU, 1G disk, SSH 22999):
   only `umm`, `umm` config byte-identical, scratch dirs and backup archive
   removed, no stray processes, wake lock released.
 
-**The one failure:** `uml4t exec p6test 'echo hi'` while the guest sat at the
-login prompt printed `[uml4t: exec timed out]` after ~70 s and did NOT run the
-command, but the CLI exited 0, masking the failure. The timeout itself is a
-documented design limitation (exec needs a logged-in console shell); the zero
-exit status is a code defect. It is being fixed in a follow-up change
-(non-zero exit on exec timeout) together with the final release build; this
-row will be updated if the parent sends the result.
+**The one failure (fixed and verified):** `uml4t exec p6test 'echo hi'` while
+the guest sat at the login prompt printed `[uml4t: exec timed out]` after
+~70 s and did NOT run the command, but the CLI exited 0, masking the failure.
+The underlying timeout at a login prompt remains a documented design
+limitation (exec needs a logged-in console shell); only the misleading zero
+exit status was a code defect. It is fixed: `rust/src/runtime.rs` now writes
+`EXEC_TIMEOUT_MSG` (`:23`, `:1463`), `exec_in` scans the stream with
+`ExecTimeoutScan` (`:2166-2199`, bounded tail, no full buffering) and returns
+exit 1 when the timeout marker was seen (the success and output-limit paths
+still return 0; the client-side 70 s deadline path already returned 1).
+Three new tests cover it: `exec_timeout_scan_detects_marker_across_chunks`,
+`exec_timeout_scan_ignores_other_messages`, and
+`exec_exit_status_reports_timeout` (end-to-end against a fake supervisor Unix
+socket, no guest boot). Full suite after the fix: 309 passed, 0 failed,
+4 ignored (99.06 s). Final release build: `cargo build --release` exit 0 in
+2m37s; binary 5,754,064 bytes, sha256
+`f300bf43c47e6b6dd20dd91a23ff977e87b6bdca0b033ff532209b39532a4e3d`;
+`uml4t version` prints 2.1.0.
 
 Memory: MemAvailable 1.38 GB before boot, 1.40 GB during, 1.29 GB after stop;
 no OOM/LMK; one guest at a time.
@@ -361,11 +372,12 @@ Ordered:
 
 **CONDITIONALLY READY** for the current use.
 
-Evidence: no blocker in the review; 301 passed / 0 failed / 4 ignored tests;
+Evidence: no blocker in the review; 309 passed / 0 failed / 4 ignored tests;
 per-instance `seccomp_spin` isolation proven; display/runtime failure paths
-(unavailable server, mid-stream disconnect) exit cleanly without hangs; no
-default was changed; all pre-existing work was preserved; no commits or
-pushes.
+(unavailable server, mid-stream disconnect) exit cleanly without hangs; the
+exec exit-status defect is fixed and verified (section 7.3); release v2.1.0 is
+published (section 10.1); no default was changed; all pre-existing work was
+preserved; no commits or pushes were made by this readiness work.
 
 Conditions and limits (explicit):
 
@@ -383,13 +395,16 @@ Conditions and limits (explicit):
 
 ### 10.1 Release
 
-**[PENDING: release publication]**
-
-UML4T 2.1.0 is being prepared: the version is bumped in `rust/Cargo.toml`,
-`rust/Cargo.lock` and `rust/src/main.rs`; tag `v2.1.0` will trigger
-`.github/workflows/release.yml`, which builds aarch64-linux-android with NDK
-r27c and publishes `uml4t` plus `SHA256SUMS`. The publication outcome will be
-recorded here.
+Release v2.1.0 was published:
+https://github.com/ProSteve123GH/uml4t/releases/tag/v2.1.0 , published
+2026-12-19T11:59:24Z and marked Latest, with assets `uml4t` + `SHA256SUMS`,
+built by `.github/workflows/release.yml` (run 50484407281, success; the branch
+`build.yml` run 50484062447 also succeeded). The annotated tag `v2.1.0` (tag
+object `a1f927d3781adff8e770d2ee35706aadb1afb7cb`) dereferences to commit
+`d5e124111233a8038a6446c5c0c81623c6b8edc6` ("Release 2.1.0: group help, exec
+exit status, display fast path, kernel_args, benchmark harness and
+investigation docs"). The release asset is CI-built for aarch64-linux-android
+with NDK r27c; its hash is not claimed to match any local build.
 
 ---
 
