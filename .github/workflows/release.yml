@@ -27,10 +27,10 @@ jobs:
       - name: Cache Rust build
         uses: Swatinem/rust-cache@v2
         with:
-          workspaces: rust -> target
+          workspaces: . -> target
 
       - name: Host compile check
-        run: cargo build --release --manifest-path rust/Cargo.toml
+        run: cargo build --release
 
       - name: Export NDK toolchain path
         run: echo "NDK=$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64" >> "$GITHUB_ENV"
@@ -40,11 +40,11 @@ jobs:
           export CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="$NDK/bin/aarch64-linux-android24-clang"
           export CC_aarch64_linux_android="$NDK/bin/aarch64-linux-android24-clang"
           export AR_aarch64_linux_android="$NDK/bin/llvm-ar"
-          cargo build --release --target aarch64-linux-android --manifest-path rust/Cargo.toml
+          cargo build --release --target aarch64-linux-android
 
       - name: Verify binary dependencies
         run: |
-          NEEDED=$(readelf -d rust/target/aarch64-linux-android/release/uml4t | grep NEEDED || true)
+          NEEDED=$(readelf -d target/aarch64-linux-android/release/uml4t | grep NEEDED || true)
           echo "$NEEDED"
           BAD=$(echo "$NEEDED" | grep -vE 'libc\.so|libdl\.so|libm\.so' || true)
           if [ -n "$BAD" ]; then
@@ -54,7 +54,7 @@ jobs:
 
       - name: Stage release assets
         run: |
-          cp rust/target/aarch64-linux-android/release/uml4t uml4t
+          cp target/aarch64-linux-android/release/uml4t uml4t
           sha256sum uml4t > SHA256SUMS
 
       - name: Publish GitHub release

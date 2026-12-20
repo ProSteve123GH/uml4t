@@ -432,7 +432,7 @@ display `rgba_to_bgra` -> presenter BGRA to u32 -> encode bytes). The
 guest's used-ring completion. The viewer called a blocking X round-trip
 `flush()` after every frame plus an unconditional 5 ms sleep.
 
-### 8.2 Implemented (`rust/src` only)
+### 8.2 Implemented (`src/` only)
 
 - `presenter.rs`:
   - `put_image_prefix` (:350) extracts the header encoding verbatim.
@@ -499,11 +499,11 @@ A prior run measured 170.8 vs 54.1 ms (3.16x).
 ### 9.1 Verified facts
 
 - **UBD is built-in and asynchronous**: `CONFIG_BLK_DEV_UBD=y`,
-  `CONFIG_BLK_DEV_UBD_SYNC` not set (`arm64/ci/kernel/cfg-smp.txt:909-911`).
+  `CONFIG_BLK_DEV_UBD_SYNC` not set (`kernel/cfg-smp.txt:909-911`).
 - **Guest root is `ubda`**, backed by a sparse ext4 image (12 GiB apparent,
   ~699 MiB allocated). The filesystem is ext4 without a journal. `fast_io`
   remounts it `noatime,nodiratime` (it does not disable the journal).
-- **Patches** (`arm64/ci/kernel/patches/README.md`):
+- **Patches** (`kernel/patches/README.md`):
   - `0001-ubd-flush-fix.patch` makes `REQ_OP_FLUSH` actually dispatch from
     `io_thread()` (a flush has `desc_cnt == 0`, so the descriptor loop skipped
     it) and syncs the writable fd (`fds[1]`, correct for COW too) instead of
@@ -517,11 +517,10 @@ A prior run measured 170.8 vs 54.1 ms (3.16x).
 ### 9.2 `io_cache` is dead
 
 `io_cache` (default 128 MB, validated 8-4096) is parsed, serialized and
-validated in both implementations (`rust/src/config.rs`,
-`arm64/src/config.cpp`) but it is **never passed to the kernel and read by
-nothing**; it is absent from the live command line. The only description is
-the CLI help "host block cache hint"; `README.md:421` says "Reserved;
-currently no effect".
+validated in the Rust implementation (`src/config.rs`) but it is **never
+passed to the kernel and read by nothing**; it is absent from the live
+command line. The only description is the CLI help "host block cache hint";
+`README.md` says "Reserved; currently no effect".
 
 Wiring it is premature:
 
@@ -712,16 +711,16 @@ attributable without LMK logs.
 ### 10.1 Two Phase 1 runtime fixes
 
 The incremental exec done-marker scan and the boot-log tail reads in
-`rust/src/runtime.rs` (Phase 1 sections 10.1-10.2). Phase 1's code-review
+`src/runtime.rs` (Phase 1 sections 10.1-10.2). Phase 1's code-review
 verdict was **APPROVE WITH NITS**: no blockers, no behavior change for real
 inputs, five accepted nits documented but not fixed (Phase 1 section 10.4).
 
 ### 10.2 `kernel_args` wiring
 
-`backend.kernel_args` was parsed and stored but never passed to the kernel
-(the C++ reference behaved the same). `Store::kernel_argv` now appends its
+`backend.kernel_args` was parsed and stored but never passed to the kernel.
+`Store::kernel_argv` now appends its
 whitespace-separated tokens after the fixed arguments
-(`rust/src/store.rs:1189-1194`); an empty value leaves argv byte-identical.
+(`src/store.rs:1189-1194`); an empty value leaves argv byte-identical.
 Three unit tests cover it (`kernel_argv_empty_extra_args_leave_argv_unchanged`,
 `kernel_argv_extra_args_are_appended_in_order`,
 `kernel_argv_extra_args_ignore_extra_whitespace`). Last recorded run:
@@ -931,9 +930,9 @@ bench/results/guest-umm-N8-20261218-194121.txt
 
 All uncommitted; no commits or pushes were made.
 
-- `rust/src/runtime.rs` - exec scan cursor, boot-log tail reads.
-- `rust/src/store.rs` - `kernel_args` appended, 3 tests.
-- `rust/src/presenter.rs`, `rust/src/vhost_gpu.rs`, `rust/src/display.rs` -
+- `src/runtime.rs` - exec scan cursor, boot-log tail reads.
+- `src/store.rs` - `kernel_args` appended, 3 tests.
+- `src/presenter.rs`, `src/vhost_gpu.rs`, `src/display.rs` -
   display fast paths, row-wise conversion, idle-only sleep.
 - `bench/` - new compiled C suite + build script + `run.sh` modes/fixes +
   README.

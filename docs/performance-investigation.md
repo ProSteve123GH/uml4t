@@ -49,7 +49,7 @@ boot-log evidence, not from kernel source in this repository.
 
 - Userspace mode is **SECCOMP**, not `ptrace`: the boot log says
   `Userspace mode: SECCOMP` (`~/.uml4t/instances/umm/console.log:20`), and the
-  launcher passes `seccomp=on` unconditionally (`rust/src/store.rs:1104`).
+  launcher passes `seccomp=on` unconditionally (`src/store.rs:1104`).
 - The stub installs its own **19-instruction seccomp BPF filter** and a
   `SIGSYS` handler (`stub_exe:0x200570-0x200584`), and cooperates with the UML
   kernel through a **shared page**.
@@ -88,7 +88,7 @@ These are three different things and must not be conflated:
 
 | Concept | Role in UML4T today | Evidence |
 |---|---|---|
-| seccomp BPF filter + `SIGSYS` handler | **Syscall-interception mechanism**: the stub traps guest syscalls and hands them to the UML kernel through the shared page | `stub_exe:0x200570-0x200584`; `seccomp=on` at `rust/src/store.rs:1104`; `Userspace mode: SECCOMP` (`console.log:20`) |
+| seccomp BPF filter + `SIGSYS` handler | **Syscall-interception mechanism**: the stub traps guest syscalls and hands them to the UML kernel through the shared page | `stub_exe:0x200570-0x200584`; `seccomp=on` at `src/store.rs:1104`; `Userspace mode: SECCOMP` (`console.log:20`) |
 | ptrace | **Fallback only**: an alternative userspace mode, its boot probes, and process teardown | Present in the binary, not exercised in this boot |
 | SKAS stub + MMU | **Address-space mechanism**: per-guest-mm stub process, host mappings, guest `TASK_SIZE` | `mode : skas`; `CONFIG_MMU=y`; `console.log:9` |
 
@@ -107,13 +107,13 @@ Key points:
 
 ## 4. Launcher and kernel command line
 
-The launcher uses `forkpty` (`rust/src/runtime.rs:777`) and `execv` (`:804`).
-The argv is built by `Store::kernel_argv` (`rust/src/store.rs:1100-1190`):
+The launcher uses `forkpty` (`src/runtime.rs:777`) and `execv` (`:804`).
+The argv is built by `Store::kernel_argv` (`src/store.rs:1100-1190`):
 
 | Argument | Source / condition |
 |---|---|
 | `mem=` | instance memory |
-| `seccomp=on` | always (`rust/src/store.rs:1104`) |
+| `seccomp=on` | always (`src/store.rs:1104`) |
 | `ncpus=` | instance CPU count |
 | `ubd0=` / `ubd1=` | root disk; second disk only when configured |
 | `root=/dev/ubda`, `rw` | root filesystem |
@@ -139,7 +139,7 @@ Notably:
 ## 5. Guest SMP
 
 - Guest SMP is real: `CONFIG_SMP=y`, `CONFIG_NR_CPUS=16`
-  (`arm64/ci/kernel/cfg-smp.txt`).
+  (`kernel/cfg-smp.txt`).
 - With `ncpus=4` the boot log shows `smp: Brought up 1 node, 4 CPUs`
   (`console.log:59-60`) and `RCU restricting CPUs from NR_CPUS=16 to
   nr_cpu_ids=4` (`console.log:42`).
@@ -153,7 +153,7 @@ Notably:
 
 ## 6. Kernel configuration factors
 
-Values are from `arm64/ci/kernel/cfg-smp.txt` (the CI base config). The shipped
+Values are from `kernel/cfg-smp.txt` (the CI base config). The shipped
 kernel embeds its actual config as IKCFG, so the two can differ in detail.
 
 | Setting | Value | Effect | Plausibly measurable? |
@@ -253,17 +253,17 @@ is unavailable and host-side instrumentation is the only measurement route.
 
 | # | Severity | Finding | Evidence |
 |---|---|---|---|
-| 1 | HIGH | Exec output accumulator is rescanned from byte 0 on every 8 KiB console chunk - O(n^2) up to the 8 MiB cap | `rust/src/runtime.rs:611-631` (`find_done_marker`), `:1113-1128` |
-| 2 | MED | Display pipeline copies each frame 3-4 times with 4+ allocations per frame | `rust/src/vhost_gpu.rs:1459-1475`, `rust/src/display.rs:1064`, `rust/src/presenter.rs:1069-1101`, `:400-409` |
-| 3 | MED | Per-pixel bounds-checked conversion loop in `cmd_flush`, running in the guest-synchronous vhost-user backend thread | `rust/src/vhost_gpu.rs:1463-1474` |
-| 4 | MED-LOW | Boot-log streaming re-reads the whole `console.log` every 120 ms | `rust/src/runtime.rs:1655` |
-| 5 | MED-LOW | Viewer loop does a blocking X round-trip (`flush`) per frame plus an unconditional 5 ms sleep | `rust/src/display.rs:1072`, `:1086` |
-| 6 | LOW | Console input is written one byte per `write` syscall | `rust/src/runtime.rs:1267`, `:1315`, `:1510`, `:2058` |
-| 7 | LOW | `Vec`-drain-as-queue with per-message allocation in the X11 reader | `rust/src/presenter.rs:821-832` |
-| 8 | LOW | Unbounded pending input backlog | `rust/src/input.rs:288` |
-| 9 | LOW | Per-iteration `Vec` allocations in poll loops | `rust/src/runtime.rs:1415-1416`, `rust/src/vhost_gpu.rs:1787-1792`, `rust/src/input.rs:563-575` |
-| 10 | LOW | `write_all` can block the supervisor up to 1 s on a stuck client | `rust/src/runtime.rs:256-264` |
-| 11 | NIT | `Damage::merge` is O(n^2) with per-pass allocation; demo CLI only | `rust/src/presenter.rs:173-192` |
+| 1 | HIGH | Exec output accumulator is rescanned from byte 0 on every 8 KiB console chunk - O(n^2) up to the 8 MiB cap | `src/runtime.rs:611-631` (`find_done_marker`), `:1113-1128` |
+| 2 | MED | Display pipeline copies each frame 3-4 times with 4+ allocations per frame | `src/vhost_gpu.rs:1459-1475`, `src/display.rs:1064`, `src/presenter.rs:1069-1101`, `:400-409` |
+| 3 | MED | Per-pixel bounds-checked conversion loop in `cmd_flush`, running in the guest-synchronous vhost-user backend thread | `src/vhost_gpu.rs:1463-1474` |
+| 4 | MED-LOW | Boot-log streaming re-reads the whole `console.log` every 120 ms | `src/runtime.rs:1655` |
+| 5 | MED-LOW | Viewer loop does a blocking X round-trip (`flush`) per frame plus an unconditional 5 ms sleep | `src/display.rs:1072`, `:1086` |
+| 6 | LOW | Console input is written one byte per `write` syscall | `src/runtime.rs:1267`, `:1315`, `:1510`, `:2058` |
+| 7 | LOW | `Vec`-drain-as-queue with per-message allocation in the X11 reader | `src/presenter.rs:821-832` |
+| 8 | LOW | Unbounded pending input backlog | `src/input.rs:288` |
+| 9 | LOW | Per-iteration `Vec` allocations in poll loops | `src/runtime.rs:1415-1416`, `src/vhost_gpu.rs:1787-1792`, `src/input.rs:563-575` |
+| 10 | LOW | `write_all` can block the supervisor up to 1 s on a stuck client | `src/runtime.rs:256-264` |
+| 11 | NIT | `Damage::merge` is O(n^2) with per-pass allocation; demo CLI only | `src/presenter.rs:173-192` |
 
 **Checked clean:** no busy waits anywhere (all poll/sleep based), no unbounded
 console/GPU queue, the PTY read path allocates nothing per chunk, gvproxy
@@ -301,7 +301,7 @@ that it is large).
 
 ## 10. Implemented changes
 
-Two low-risk fixes were implemented in `rust/src/runtime.rs` only. They are
+Two low-risk fixes were implemented in `src/runtime.rs` only. They are
 **uncommitted** (this investigation made no commits).
 
 ### 10.1 Incremental exec done-marker scan
@@ -441,7 +441,7 @@ changed based on this experiment.
 - **seccomp filters are installable** by apps (verified), which is what the
   stub's filter relies on.
 - **memfd exec is refused** by Android, so the kernel cannot exec the stub from
-  a memfd; `stub_exe=` is required (`rust/src/store.rs:1141`).
+  a memfd; `stub_exe=` is required (`src/store.rs:1141`).
 - **`PROT_EXEC` mmap works**, and the **stub cycle counter works**.
 - **Host page size is 4 KiB** while the guest uses 16 KiB pages.
 - **8 heterogeneous CPUs (4+4)**, no affinity applied; thermal throttling and
@@ -513,7 +513,7 @@ configuration, not a per-run flag. Measure with the same bench commands and
 compare medians; do not compare single reps.
 
 For CPU scaling, run the suite against instances created with `--cpus N`
-(passed as `ncpus=`, `rust/src/store.rs:1105`) and with different `--mem`
+(passed as `ncpus=`, `src/store.rs:1105`) and with different `--mem`
 values, then rerun the suite.
 
 ### 14.3 Evidence files used by this document
@@ -522,9 +522,9 @@ values, then rerun the suite.
 - `bench/results/host-20261218-165521.txt`
 - `bench/results/guest-umm-20261218-165727.txt`
 - `bench/results/compare-20261218-170216.txt`
-- `arm64/ci/kernel/cfg-smp.txt`
+- `kernel/cfg-smp.txt`
 - `.github/workflows/runtime-assets.yml`
-- `rust/src/store.rs` (`kernel_argv`), `rust/src/runtime.rs` (cited sections)
+- `src/store.rs` (`kernel_argv`), `src/runtime.rs` (cited sections)
 - Boot log: `~/.uml4t/instances/umm/console.log` (investigation evidence; not
   part of the repository)
 

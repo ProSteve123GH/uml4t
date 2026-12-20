@@ -1,6 +1,6 @@
 # UML4T
 
-**Current release: 2.1.0.**
+**Current release: 2.1.1.**
 
 UML4T is a rootless container manager for Termux on Android (aarch64). It boots a
 real Linux kernel as an ordinary unprivileged process (User-Mode Linux) and gives
@@ -10,8 +10,7 @@ userspace network with NAT/DHCP/DNS, and a built-in Dropbear SSH server.
 No root, no proot, no QEMU. The guest is a real Linux kernel running as your
 Termux user, so Android needs no special privileges or kernel modules.
 
-- **Maintained implementation:** the Rust crate in [`rust/`](rust/).
-- **Reference implementation:** the C++ tree in [`arm64/`](arm64/), frozen at v1.3.0.
+- **Implementation:** the Rust crate at the repository root ([`src/`](src/)).
 - **Guest:** Ubuntu 26.04.1 LTS (arm64).
 - **Kernel:** arm64 UML 7.2.0-rc4, built by CI from the pinned
   [`Raymer8639/linux-um-arm64`](https://github.com/Raymer8639/linux-um-arm64) fork.
@@ -58,7 +57,9 @@ Termux user, so Android needs no special privileges or kernel modules.
 
 ## Requirements
 
-- Termux on Android, aarch64, no root.
+- Termux on Android, aarch64, no root. Other Android terminal emulators also
+  work: when `$HOME` is unset or not writable the store falls back to a
+  writable directory (see [Store layout](#store-layout)).
 - Enough free memory for the guests (default 512 MB each) and disk space for the
   runtime assets plus one sparse image per container.
 - Internet access on the host for `uml4t setup`.
@@ -152,7 +153,14 @@ The only remaining optional external is `$EDITOR`/`$VISUAL` for `config edit`.
 
 ### Store layout
 
-`setup` keeps everything under `~/.uml4t` (override with `UML4T_HOME=/path`):
+`setup` keeps everything under `~/.uml4t` (override with `UML4T_HOME=/path`).
+When `$HOME` is missing or not writable - common in Android terminals other
+than Termux - the store falls back in order to `$PWD/.uml4t`, then
+`<exe dir>/.uml4t`, printing one warning line. The UML kernel child always gets
+a writable `TMPDIR`: `$TMPDIR` when usable, else `<store>/tmp` (mode 0700), else
+`<exe dir>/.uml4t-tmp`. UML4T therefore runs from generic Android terminal
+emulators, not just Termux (the runtime assets are still fetched with
+`uml4t setup`):
 
 ```
 ~/.uml4t/
@@ -330,7 +338,7 @@ normalized to `uml4t start dev`, and `uml4t config set …`, `profile …`,
 | `uml4t storage grow <name> <size> [--data]` | Grow a stopped instance's root disk (or the `/data` disk). |
 | `uml4t config show\|get\|set\|reset\|validate\|migrate\|edit <name> ...` | Read, change, validate or migrate instance configuration. |
 | `uml4t profile list\|show\|save\|apply\|delete ...` | List, inspect, save, apply or delete profiles. |
-| `uml4t network inspect\|dns\|forward add\|list\|rm ...` | Inspect networking, set DNS, manage host-to-guest forwards. |
+| `uml4t network inspect\|dns\|forward add [--proto tcp\|udp\|http]\|list\|rm ...` | Inspect networking, set DNS, manage host-to-guest forwards. |
 | `uml4t x11 <name> [--display N] [--stop] [-- <cmd...>]` | Bridge Termux:X11 into the guest over TCP. |
 | `uml4t display <name> [--stop]` | Show the host display viewer status, or stop it. |
 | `uml4t backend ...` | Planned execution-backend selection; not implemented. |
@@ -339,6 +347,38 @@ Internal helper commands (`__presenter`, `__display-viewer`, `__vk-daemon`,
 `__x11proxy`, `__bench-hostfs`, `__tcp-echo`, `__unix-echo`, `__gpu-probe`,
 `__display-selftest`, `__complete`) exist for the host services and are not part
 of the public CLI.
+
+### Port forwards
+
+`uml4t network forward add <name> HOST_PORT:GUEST_PORT [--proto tcp|udp|http]`
+adds a host-to-guest forward on `127.0.0.1` (change the bind address with
+`--host`) next to the automatic SSH forward. `--host-port`, `--guest-port` and
+`--host` are also accepted as flags (with `=` or a separate value):
+
+```sh
+uml4t network forward add dev 8080:80                # tcp (the default)
+uml4t network forward add dev 5353:53 --proto udp    # real UDP forwarding
+uml4t network forward add dev --host-port 8443 --guest-port 443 --proto=http
+uml4t network forward list dev
+uml4t network forward rm dev 8080                    # remove by host port
+```
+
+- `tcp` (default) writes `"<host>:<port>": "192.168.127.2:<guest>"` to
+  gvproxy's `forwards` map.
+- `udp` writes `"udp:<host>:<port>": "192.168.127.2:<guest>"` and is real UDP
+  forwarding (verified end-to-end: a host datagram arrived in the guest).
+- `http` is only a label for TCP (HTTP runs over TCP). `forward list` shows
+  `http over tcp`, and the generated gvproxy YAML is byte-identical to `tcp`.
+  Measured: an HTTP server forwarded with `--proto tcp` and with `--proto http`
+  both returned HTTP 200 - there is no behavioural difference. An earlier
+  observation that switching tcp to http "fixed" a forward was not
+  reproducible; the likely cause was the restart.
+
+Duplicate rules are checked per transport: `tcp` and `udp` may share a host
+port, while `tcp` and `http` collide. Known limitation: `forward rm <name>
+HOST_PORT` removes every rule on that host port, regardless of protocol. Host
+ports must be 1024-65535 (unprivileged only), guest ports 1-65535, and changes
+apply after `uml4t restart <name>`.
 
 ### `create` options
 
@@ -603,94 +643,104 @@ and caveats.
 
 ```sh
 pkg install rust        # on Termux
-cd rust
 cargo build --release
 cargo test
 ```
 
-The binary is at `rust/target/release/uml4t`. `make -C rust install
-PREFIX="$PREFIX"` is available too (`rust/Makefile`).
+The binary is at `target/release/uml4t`. `make install
+PREFIX="$PREFIX"` is available too (`Makefile`).
 
-CI cross-builds for `aarch64-linux-android` with the Android NDK (API 24+) and
-publishes `uml4t` + `SHA256SUMS` on tags. The release binary is about 5.7 MB
-(aarch64, stripped, thin LTO).
+CI cross-builds for `aarch64-linux-android` with the Android NDK (r27c,
+API 24+) and publishes `uml4t` + `SHA256SUMS` on tags. The release binary is
+about 5.7 MB (aarch64, stripped, thin LTO). To cross-compile locally:
+
+```sh
+NDK="${ANDROID_NDK_HOME:-$ANDROID_SDK_ROOT/ndk/27.2.12479018}"
+export CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android24-clang"
+export CC_aarch64_linux_android="$CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER"
+export AR_aarch64_linux_android="$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-ar"
+
+rustup target add aarch64-linux-android
+cargo build --release --target aarch64-linux-android
+```
+
+The result is `target/aarch64-linux-android/release/uml4t`, a normal
+dynamically linked Android (bionic) executable for Termux - not a static musl
+binary. It cannot run on the x86_64 build host.
 
 ### Kernel and runtime payload
 
 [`.github/workflows/runtime-assets.yml`](.github/workflows/runtime-assets.yml)
 clones the pinned kernel fork, applies the UBD flush/vectored-I/O patches from
-`arm64/ci/kernel/patches/`, builds with the config in `arm64/ci/kernel/cfg-smp.txt`
+`kernel/patches/`, builds with the config in `kernel/cfg-smp.txt`
 plus the Docker/netfilter/display symbols (NDK r29 clang), and publishes
 `linux-bionic`, `stub_exe`, gvproxy, the Ubuntu base mirror, guest support and
 the systemd packages to the `runtime-assets` release. This release is not
 marked "latest"; `uml4t setup` fetches from it.
-
-### Frozen C++ reference
-
-The C++ tree in `arm64/` can still be built with Zig (0.17.1 was used for the
-reference build):
-
-```sh
-cd arm64
-./tools/embed-patches.sh    # regenerate src/guest_files.inc from patches/guest/*
-./build.sh                  # -> build/uml4t (aarch64-linux-musl, static)
-```
 
 ---
 
 ## Repository layout
 
 ```
-rust/                     maintained manager (Rust crate, v2.1.0)
-  Cargo.toml              crate manifest (flate2, ruzstd, rustls+webpki-roots, russh+tokio)
-  Makefile                build / install / test convenience targets
-  src/
-    main.rs               CLI dispatch and command implementations
-    cli.rs                command registry, aliases, help, completion
-    config.rs             INI v2 config, validation, legacy 1.x migration
-    store.rs              assets, rootfs patching, ext4 images, kernel argv
-    runtime.rs            supervisor, PTY, control socket, gvproxy lifecycle
-    ext4.rs               native ext4 writer (create/repair/grow)
-    targz.rs              native tar.gz reader/writer
-    deb.rs                native .deb extraction
-    download.rs           HTTPS downloads (rustls + webpki-roots)
-    sha256.rs             native SHA-256
-    sshclient.rs          built-in SSH client (russh + tokio)
-    display.rs            vhost-user GPU/input display viewer
-    presenter.rs          minimal X11 presenter
-    vhost_gpu.rs          virtio-gpu command handling
-    input.rs              virtio-input handling
-    x11.rs                Termux:X11 -> guest TCP bridge
-    gpu.rs                Vulkan-RPC host daemon lifecycle (alpha)
-    vk.rs                 Vulkan-RPC protocol and daemon (alpha)
-    probe.rs              GPU/host probes
-    bench_hostfs.rs       internal hostfs mmap benchmark
-    arch.rs               architecture-specific constants
-    util.rs               colors, output, device/hostname detection, shell helpers
-    guest_files.rs        GENERATED embeds of arm64/patches/guest/* via include_str!
-  guest/                  host-share init and helper embedded by the Rust build
-  vk/icd/                 guest Vulkan ICD sources (alpha)
-
-arm64/                    frozen C++ reference tree (v1.3.0) + guest/kernel inputs
-  src/                    C++ manager sources
-  patches/guest/          guest init, poweroff, reboot, bashrc, network/SSH/Docker units
-  ci/kernel/              pinned UML config (cfg-smp.txt) + UBD patches
-  tools/                  embed-patches.sh, vendored miniz inflate
-  build.sh, Makefile      reference build (Zig, static musl)
+Cargo.toml                crate manifest (flate2, ruzstd, rustls+webpki-roots, russh+tokio)
+Makefile                  build / install / test convenience targets
+src/                      Rust manager sources (v2.1.1)
+  main.rs                 CLI dispatch and command implementations
+  cli.rs                  command registry, aliases, help, completion
+  config.rs               INI v2 config, validation, legacy 1.x migration
+  store.rs                assets, rootfs patching, ext4 images, kernel argv
+  runtime.rs              supervisor, PTY, control socket, gvproxy lifecycle
+  ext4.rs                 native ext4 writer (create/repair/grow)
+  targz.rs                native tar.gz reader/writer
+  deb.rs                  native .deb extraction
+  download.rs             HTTPS downloads (rustls + webpki-roots)
+  sha256.rs               native SHA-256
+  sshclient.rs            built-in SSH client (russh + tokio)
+  display.rs              vhost-user GPU/input display viewer
+  presenter.rs            minimal X11 presenter
+  vhost_gpu.rs            virtio-gpu command handling
+  input.rs                virtio-input handling
+  x11.rs                  Termux:X11 -> guest TCP bridge
+  gpu.rs                  Vulkan-RPC host daemon lifecycle (alpha)
+  vk.rs                   Vulkan-RPC protocol and daemon (alpha)
+  probe.rs                GPU/host probes
+  bench_hostfs.rs         internal hostfs mmap benchmark
+  arch.rs                 architecture-specific constants
+  util.rs                 colors, output, device/hostname detection, shell helpers
+  guest_files.rs          embeds guest/* and vk/icd/* via include_str!
+guest/                    guest init, network/SSH/Docker units and host-share helper
+kernel/                   pinned UML config (cfg-smp.txt) + UBD patches
+vk/icd/                   guest Vulkan ICD sources (alpha)
 
 bench/                    benchmark harness (shell + compiled suites) and raw results
 docs/                     performance investigation reports and index
 .github/workflows/        build.yml, release.yml, runtime-assets.yml
 ```
 
-Guest scripts are owned by `arm64/patches/guest/*` (plus the host-share helper
-in `rust/guest/`); `rust/src/guest_files.rs` embeds them with `include_str!`.
-The `@U4T_REBOOT_NR@` placeholder is substituted at runtime in
-`rust/src/store.rs`, exactly as the C++ did.
+Guest scripts are owned by `guest/*`; `src/guest_files.rs` embeds them with
+`include_str!`. The `@U4T_REBOOT_NR@` placeholder is substituted at runtime in
+`src/store.rs`.
 
 ---
 
 ## Changelog
+
+### 2.1.1
+
+- **Forward protocols:** `network forward add --proto tcp|udp|http`. UDP is
+  forwarded natively by gvproxy (verified end-to-end); `http` is a label for
+  TCP with byte-identical output and no measured behavioural difference.
+- **Unique forward section names:** `rm` followed by `add` could create
+  duplicate `[forward.fN]` sections and silently drop a forward on reload; new
+  names now use the highest suffix + 1, with a regression test.
+- **HOME/TMPDIR fallbacks:** when `$HOME` is missing or unwritable the store
+  falls back to `$PWD/.uml4t` or the executable directory, and the kernel child
+  always gets a writable `TMPDIR` - UML4T now runs from generic Android terminal
+  emulators, not just Termux.
+- **Repository restructure:** the Rust crate is at the repository root, kernel CI
+  inputs live in `kernel/`, and the frozen C++ reference tree is gone.
+- **Docs:** README cleanup and updated store/port-forward documentation.
 
 ### 2.1.0
 
@@ -774,10 +824,9 @@ inside the guest, and treat the SSH forward as a development convenience too.
 See [DISCLAIMER.md](DISCLAIMER.md).
 
 **Is this a rewrite? Will my containers survive?**
-The Rust manager in `rust/` is the maintained implementation and the C++ tree
-in `arm64/` is the frozen reference. Configs, disks, SSH ports, control-socket
-protocol and guest patches are unchanged, so existing `~/.uml4t` stores keep
-working without migration.
+The Rust manager at the repository root is the implementation. Configs, disks,
+SSH ports, control-socket protocol and guest patches are unchanged, so existing
+`~/.uml4t` stores keep working without migration.
 
 ---
 

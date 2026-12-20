@@ -35,7 +35,7 @@ the repository. **INFERENCE** marks conclusions derived from that evidence.
   milliseconds; killing the X server mid-stream ends the presenter with a
   broken pipe instead of a hang (section 7).
 - **VERIFIED - the fix round is complete.** All four review fixes were
-  applied in `rust/src/runtime.rs` and `rust/src/presenter.rs`, each with a
+  applied in `src/runtime.rs` and `src/presenter.rs`, each with a
   test (section 4); two of the tests were verified to fail without their fix.
 - **Overall readiness: CONDITIONALLY READY** for the current use
   (section 10). No blocker; the conditions and limits are listed there.
@@ -120,8 +120,8 @@ extending `incremental_done_scan_matches_full_scan`).
 
 ## 4. Code changes made
 
-VERIFIED. All four review fixes were applied in `rust/src/runtime.rs` and
-`rust/src/presenter.rs` only, each with a test.
+VERIFIED. All four review fixes were applied in `src/runtime.rs` and
+`src/presenter.rs` only, each with a test.
 
 | Fix | Location | Result |
 |---|---|---|
@@ -153,7 +153,7 @@ Termux on Android, `$PREFIX`-based toolchain, rustc/cargo 1.100.1.
 VERIFIED: no `rustfmt.toml` exists (formatting is not configured).
 
 ```
-cd rust && cargo fmt --check
+cargo fmt --check
 ```
 
 - Result: **FAIL** - 402 diff hunks across 21 files. This is pre-existing and
@@ -165,7 +165,7 @@ cd rust && cargo fmt --check
 ### 5.2 Compile check
 
 ```
-cd rust && cargo check --all-targets
+cargo check --all-targets
 ```
 
 - Result: **OK**, 0 errors, 22 unique warnings (never-used style). All are in
@@ -176,7 +176,7 @@ cd rust && cargo check --all-targets
 ### 5.3 Test suite
 
 ```
-cd rust && cargo test
+cargo test
 ```
 
 - Result: `test result: ok. 299 passed; 0 failed; 4 ignored` in 89.90 s - the
@@ -311,7 +311,7 @@ the guest sat at the login prompt printed `[uml4t: exec timed out]` after
 ~70 s and did NOT run the command, but the CLI exited 0, masking the failure.
 The underlying timeout at a login prompt remains a documented design
 limitation (exec needs a logged-in console shell); only the misleading zero
-exit status was a code defect. It is fixed: `rust/src/runtime.rs` now writes
+exit status was a code defect. It is fixed: `src/runtime.rs` now writes
 `EXEC_TIMEOUT_MSG` (`:23`, `:1463`), `exec_in` scans the stream with
 `ExecTimeoutScan` (`:2166-2199`, bounded tail, no full buffering) and returns
 exit 1 when the timeout marker was seen (the success and output-limit paths

@@ -72,7 +72,7 @@ files (`fs/exec.c`, `kernel/{fork,exit,signal}.c`, `mm/{memory,mmap}.c`,
 Kernel facts below cite this tree. Phase 3's binary-derived facts
 (`linux-bionic`/`stub_exe` disassembly) are cited as such.
 
-The pinned build config (`arm64/ci/kernel/cfg-smp.txt`): `HZ=100`, `PREEMPT`
+The pinned build config (`kernel/cfg-smp.txt`): `HZ=100`, `PREEMPT`
 not set (voluntary), `MUTEX_SPIN_ON_OWNER=y`, `SMP=y`, `NR_CPUS=16`;
 `LOCK_STAT`, `DEBUG_MUTEXES`, `DEBUG_ATOMIC_SLEEP` and `PROVE_LOCKING` off.
 

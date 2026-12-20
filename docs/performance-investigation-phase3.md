@@ -81,10 +81,9 @@ performance cluster is about 4.5x the efficiency cluster (1024 vs 228).
 
 Two constraints apply to everything below:
 
-- **The Linux kernel source is not in this checkout.** `arm64/ci/kernel/`
-  holds only the build config (`cfg-smp.txt`) and patches; `arm64/src/` is the
-  C++ reference launcher. Kernel-side facts are therefore derived from the
-  shipped binaries, not from source.
+- **The Linux kernel source is not in this checkout.** `kernel/` holds only
+  the build config (`cfg-smp.txt`) and the UBD patches. Kernel-side facts are
+  therefore derived from the shipped binaries, not from source.
 - **In-guest tracing/perf is unavailable:** `CONFIG_PROFILING` is off, and
   there is no debugfs or tracer. Instrumentation is host-side (`/proc`, thread
   samples) plus the guest console.
@@ -94,7 +93,7 @@ Two constraints apply to everything below:
 ## 3. Baseline configuration and hashes
 
 Branch `uml4t` at `c84bb32`. Uncommitted at the time of writing: modified
-`rust/src/{display,presenter,runtime,store,vhost_gpu}.rs`; untracked `bench/`
+`src/{display,presenter,runtime,store,vhost_gpu}.rs`; untracked `bench/`
 and `docs/`. Nothing was committed or pushed in any phase; existing work was
 preserved.
 
@@ -103,7 +102,7 @@ Binary hashes at phase start (**VERIFIED** with `sha256sum`):
 | Artifact | sha256 |
 |---|---|
 | `bench/bin/bench` | `8263738c43108f349b07079f1c654af7cf3dc5437fe26d6fd42d5a82219cb252` |
-| `rust/target/debug/uml4t` | `82d1fc3ede8590cb0e1f848df3a537e701982ee7d73dc804f201537b3eb15c78` |
+| `target/debug/uml4t` | `82d1fc3ede8590cb0e1f848df3a537e701982ee7d73dc804f201537b3eb15c78` |
 | installed `$PREFIX/bin/uml4t` (old release) | `f786252f37241f380bf3e2f37104e25536ff03e172aa2e5f83352f8bff9f0ed1` |
 
 Guest `/root/bench` was redeployed during the 1-vs-2-vCPU round and verified to
@@ -511,7 +510,7 @@ files; runner `bench/results/phase3/tools/spin-leg.sh`.
 
 ## 9. Display live/release validation
 
-**VERIFIED** (release profile). Release binary `rust/target/release/uml4t`
+**VERIFIED** (release profile). Release binary `target/release/uml4t`
 sha256 `b97281fae6e4e18ea0b4e58f238ef00c6fffa49f60be6a349861dfb579f39fe5`
 (opt-level 2, thin LTO, strip), built on-device. Termux:X11 server live on `:0`
 (pid started for the test, killed afterwards; a stale socket was left,

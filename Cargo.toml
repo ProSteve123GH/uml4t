@@ -1,0 +1,27 @@
+[package]
+name = "uml4t"
+version = "2.1.1"
+edition = "2021"
+authors = ["ProSteve123GH"]
+license = "MIT"
+description = "Static UML container manager for Termux/Android aarch64"
+
+[[bin]]
+name = "uml4t"
+path = "src/main.rs"
+
+[profile.release]
+opt-level = 2
+strip = true
+lto = "thin"
+
+[dependencies]
+flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
+# Pure-Rust zstd decoder for .deb payloads (data.tar.zst).
+ruzstd = "0.9"
+rustls = { version = "0.23", default-features = false, features = ["std", "tls12", "ring", "logging"] }
+webpki-roots = "0.26"
+# Built-in SSH client for `uml4t ssh` when OpenSSH is not installed.
+# Pure Rust; the ring backend is already used through rustls above.
+russh = { version = "0.66", default-features = false, features = ["ring", "cipher-aes-ctr", "cipher-aes-gcm"] }
+tokio = { version = "1", features = ["rt", "net", "io-util", "time", "macros", "sync"] }

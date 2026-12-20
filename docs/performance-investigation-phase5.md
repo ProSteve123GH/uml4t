@@ -43,7 +43,7 @@ VERIFIED for the whole phase.
 VERIFIED: unchanged.
 
 - Branch `uml4t` at `c84bb32` before and after the phase.
-- Uncommitted: modified `rust/src/{display,presenter,runtime,store,vhost_gpu}.rs`;
+- Uncommitted: modified `src/{display,presenter,runtime,store,vhost_gpu}.rs`;
   untracked `bench/` and `docs/`.
 - Nothing was committed or pushed in any phase, and no existing work was
   discarded.
@@ -272,7 +272,7 @@ justification. The expected "default unchanged" answer is supported.
 
 COMPLETED (human check, user-performed) under Termux:X11.
 
-Live session: release binary `rust/target/release/uml4t`, sha256
+Live session: release binary `target/release/uml4t`, sha256
 `b97281fae6e4e18ea0b4e58f238ef00c6fffa49f60be6a349861dfb579f39fe5`, against a
 live Termux:X11 server (`:0`, started for the test and stopped afterwards;
 fresh X0 socket). Three runs at 10 fps x 400 frames:

@@ -4,3 +4,5 @@
 *.stderr
 *.out
 *.err
+*.backup
+*-gvproxy-yaml-*.yaml
