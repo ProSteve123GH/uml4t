@@ -22,7 +22,10 @@ jobs:
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
         with:
-          targets: aarch64-linux-android
+          targets: aarch64-linux-android, x86_64-unknown-linux-musl
+
+      - name: Install musl tooling
+        run: sudo apt-get update && sudo apt-get install -y musl-tools
 
       - name: Cache Rust build
         uses: Swatinem/rust-cache@v2
@@ -52,15 +55,34 @@ jobs:
             exit 1
           fi
 
+      - name: Build x86_64 Linux (musl)
+        run: |
+          export CC_x86_64_unknown_linux_musl=musl-gcc
+          cargo build --release --target x86_64-unknown-linux-musl
+
+      - name: Verify x86_64 binary is static
+        run: |
+          BIN=target/x86_64-unknown-linux-musl/release/uml4t
+          NEEDED=$(readelf -d "$BIN" | grep NEEDED || true)
+          INTERP=$(readelf -l "$BIN" | grep INTERP || true)
+          echo "$NEEDED"
+          echo "$INTERP"
+          if [ -n "$NEEDED" ] || [ -n "$INTERP" ]; then
+            echo "::error::x86_64 binary is not static (NEEDED: $NEEDED; INTERP: $INTERP)"
+            exit 1
+          fi
+
       - name: Stage release assets
         run: |
           cp target/aarch64-linux-android/release/uml4t uml4t
-          sha256sum uml4t > SHA256SUMS
+          cp target/x86_64-unknown-linux-musl/release/uml4t uml4t-x86_64
+          sha256sum uml4t uml4t-x86_64 > SHA256SUMS
 
       - name: Publish GitHub release
         uses: softprops/action-gh-release@v2
         with:
           files: |
             uml4t
+            uml4t-x86_64
             SHA256SUMS
           generate_release_notes: false

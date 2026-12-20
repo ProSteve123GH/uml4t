@@ -42,7 +42,7 @@ extern "C" fn on_sigint(_: c_int) {
     unsafe { _exit(0) }
 }
 
-const UML4T_VERSION: &str = "2.1.1";
+const UML4T_VERSION: &str = "2.2.0";
 
 type CmdResult = Result<i32, String>;
 
@@ -692,7 +692,7 @@ fn cmd_repair(store: &Store, a: &[String]) -> CmdResult {
             return Ok(1);
         }
         // Guest Vulkan shim sources and the boot-time installer helper.
-        for (rel, body, mode) in gpu::GUEST_FILES {
+        for (rel, body, mode) in gpu::guest_files(arch::X86_64) {
             let path = format!("/{rel}");
             if let Err(err) = ext4::write_file(&img, &path, body.as_bytes(), mode) {
                 util::fail(&format!("Cannot repair {path}: {err}"));

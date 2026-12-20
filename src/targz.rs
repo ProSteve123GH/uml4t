@@ -1121,7 +1121,8 @@ mod tests {
             return;
         };
         let archive = PathBuf::from(home)
-            .join(".uml4t/cache/ubuntu-base-26.04.1-base-arm64.tar.gz");
+            .join(".uml4t/cache")
+            .join(crate::arch::UBUNTU_ASSET);
         if !archive.exists() || crate::util::which("tar").is_empty() {
             return;
         }

@@ -1,20 +1,24 @@
 # UML4T
 
-**Current release: 2.1.1.**
+**Current release: 2.2.0.**
 
-UML4T is a rootless container manager for Termux on Android (aarch64). It boots a
-real Linux kernel as an ordinary unprivileged process (User-Mode Linux) and gives
-each container its own sparse ext4 disks, a PTY console, a Unix control socket, a
-userspace network with NAT/DHCP/DNS, and a built-in Dropbear SSH server.
+UML4T is a rootless container manager for Termux on Android (aarch64) and for
+x86_64 Linux. It boots a real Linux kernel as an ordinary unprivileged process
+(User-Mode Linux) and gives each container its own sparse ext4 disks, a PTY
+console, a Unix control socket, a userspace network with NAT/DHCP/DNS, and a
+built-in Dropbear SSH server.
 
 No root, no proot, no QEMU. The guest is a real Linux kernel running as your
 Termux user, so Android needs no special privileges or kernel modules.
 
 - **Implementation:** the Rust crate at the repository root ([`src/`](src/)).
-- **Guest:** Ubuntu 26.04.1 LTS (arm64).
-- **Kernel:** arm64 UML 7.2.0-rc4, built by CI from the pinned
-  [`Raymer8639/linux-um-arm64`](https://github.com/Raymer8639/linux-um-arm64) fork.
-- **Host:** Termux on Android, aarch64 (validated on Android 16, Samsung SM-X230).
+- **Guest:** Ubuntu 26.04.1 LTS (arm64 on aarch64 hosts, amd64 on x86_64 hosts).
+- **Kernel:** UML 7.2.0-rc4, built by CI from the pinned
+  [`Raymer8639/linux-um-arm64`](https://github.com/Raymer8639/linux-um-arm64) fork
+  with `SUBARCH` selecting the guest ISA.
+- **Host:** Termux on Android, aarch64 (validated on Android 16, Samsung SM-X230),
+  or x86_64 Linux - see [docs/x86_64-port.md](docs/x86_64-port.md) for the port
+  status.
 
 > Docker cannot run on the Termux **host**, but it runs normally *inside* the UML
 > guest, where the guest kernel provides cgroups, namespaces, overlayfs and
@@ -27,9 +31,9 @@ Termux user, so Android needs no special privileges or kernel modules.
 
 - **Rootless by design.** User-Mode Linux is a normal process; there is no root,
   proot, chroot, loop device or TUN/TAP on the host.
-- **Real Linux guest.** Ubuntu 26.04.1 LTS on an arm64 UML kernel, with SMP
-  (one host thread per vCPU), a PTY console and a Unix control socket per
-  container.
+- **Real Linux guest.** Ubuntu 26.04.1 LTS on a UML kernel for the host
+  architecture, with SMP (one host thread per vCPU), a PTY console and a Unix
+  control socket per container.
 - **Persistent storage.** Sparse ext4 root disk per container plus an optional
   second disk mounted at `/data`. Images are created, repaired and grown by a
   native ext4 writer.
@@ -57,14 +61,19 @@ Termux user, so Android needs no special privileges or kernel modules.
 
 ## Requirements
 
-- Termux on Android, aarch64, no root. Other Android terminal emulators also
-  work: when `$HOME` is unset or not writable the store falls back to a
-  writable directory (see [Store layout](#store-layout)).
+- Termux on Android, aarch64, no root - or x86_64 Linux, where the static
+  `uml4t-x86_64` binary also runs in Termux x86_64. Other Android terminal
+  emulators also work: when `$HOME` is unset or not writable the store falls
+  back to a writable directory (see [Store layout](#store-layout)).
 - Enough free memory for the guests (default 512 MB each) and disk space for the
   runtime assets plus one sparse image per container.
 - Internet access on the host for `uml4t setup`.
 - Optional: `$EDITOR`/`$VISUAL` for `config edit` (the interactive menu works
   without it).
+
+The x86_64 port is covered by unit tests and CI builds (manager, kernel and
+asset pipeline), but booting the x86_64 guest has not been validated yet; the
+remaining checks are listed in [docs/x86_64-port.md](docs/x86_64-port.md).
 
 Docker is **not** required on the host. If you want the compiled benchmark
 suite, install `zig` (`pkg install zig`).
@@ -73,33 +82,52 @@ suite, install `zig` (`pkg install zig`).
 
 ## Install
 
-```sh
-pkg update
-curl -fL --retry 3 -o "$PREFIX/bin/uml4t" \
-  https://github.com/ProSteve123GH/uml4t/releases/latest/download/uml4t
-chmod +x "$PREFIX/bin/uml4t"
+Pick the block for your host; both end with the same `setup`/`doctor` steps.
 
-# optional: verify the release checksum
+```sh
+# aarch64 / Termux on Android
+pkg update
 cd "$PREFIX/bin"
+curl -fLO https://github.com/ProSteve123GH/uml4t/releases/latest/download/uml4t
 curl -fLO https://github.com/ProSteve123GH/uml4t/releases/latest/download/SHA256SUMS
-sha256sum -c SHA256SUMS
+sha256sum -c --ignore-missing SHA256SUMS   # optional, verifies uml4t
+chmod +x uml4t
+
+# x86_64 Linux (static musl; the same file works in Termux x86_64)
+mkdir -p "$HOME/.local/bin" && cd "$HOME/.local/bin"
+curl -fLO https://github.com/ProSteve123GH/uml4t/releases/latest/download/uml4t-x86_64
+curl -fLO https://github.com/ProSteve123GH/uml4t/releases/latest/download/SHA256SUMS
+sha256sum -c --ignore-missing SHA256SUMS   # optional, verifies uml4t-x86_64
+chmod +x uml4t-x86_64
+ln -sf uml4t-x86_64 uml4t
+export PATH="$HOME/.local/bin:$PATH"
 
 uml4t version
 uml4t setup      # fetch and verify the kernel, stub, gvproxy, Ubuntu base and guest support
 uml4t doctor
 ```
 
-The stable release publishes only the `uml4t` manager binary (aarch64/Termux)
-and `SHA256SUMS`. The runtime payload lives in the separate, non-stable
-**`runtime-assets`** release: the arm64 UML kernel (`linux-bionic`), `stub_exe`,
-`gvproxy-linux-arm64`, the Ubuntu 26.04.1 base mirror, `guest-support.tar.gz`
-(BusyBox + Dropbear) and the pinned systemd `.deb` packages used by
-`create --init systemd`. `uml4t setup` downloads each asset and verifies it
-against that release's `SHA256SUMS` manifest.
+The v2.2.0 release publishes both manager binaries plus `SHA256SUMS`:
 
-The manager is a normal Android (bionic) executable for Termux, linked only
-against the system libraries (`libc`, `libdl`, `libm`). It is not a static musl
-binary.
+| Host | Manager binary | Runtime payload release |
+|------|----------------|-------------------------|
+| aarch64 / Termux on Android | `uml4t` (bionic, dynamic) | `runtime-assets` |
+| x86_64 Linux | `uml4t-x86_64` (static musl) | `runtime-assets-x86_64` |
+
+The runtime payload lives in separate, non-stable releases, one per
+architecture: the UML kernel (`linux-bionic` on arm64, `linux-x86_64` on
+x86_64), `stub_exe`, gvproxy (`gvproxy-linux-arm64` / `gvproxy-linux-amd64`), the
+Ubuntu 26.04.1 base mirror (arm64 / amd64), `guest-support.tar.gz` (BusyBox +
+Dropbear) and the pinned systemd `.deb` packages used by
+`create --init systemd`. The manager selects its release tag at compile time,
+so `uml4t setup` always fetches the payload for the host it was built for, and
+verifies each asset against that release's `SHA256SUMS` manifest.
+
+On aarch64 the manager is a normal Android (bionic) executable for Termux,
+linked only against the system libraries (`libc`, `libdl`, `libm`). The x86_64
+build (`uml4t-x86_64`) is a static musl executable with no dynamic loader or
+shared-library dependencies, so it runs on any x86_64 Linux (including Termux
+x86_64).
 
 ### `setup` fetch sources
 
@@ -164,7 +192,7 @@ emulators, not just Termux (the runtime assets are still fetched with
 
 ```
 ~/.uml4t/
-├── bin/                 linux-bionic, stub_exe, gvproxy-linux-arm64
+├── bin/                 kernel, stub_exe, gvproxy (arch-specific names)
 ├── cache/               Ubuntu base mirror, guest-support.tar.gz, SHA256SUMS, systemd .debs
 ├── base/rootfs/         patched Ubuntu 26.04.1 rootfs, extracted once
 ├── instances/<name>/    config, rootfs.ext4, data.ext4, console.log, ssh_known_hosts,
@@ -173,6 +201,11 @@ emulators, not just Termux (the runtime assets are still fetched with
 ├── exports/             default export destination (created on demand)
 └── backups/             timestamped backups (created on demand)
 ```
+
+The `bin/` asset names follow the host architecture: `linux-bionic` and
+`gvproxy-linux-arm64` on arm64, `linux-x86_64` and `gvproxy-linux-amd64` on
+x86_64. The base rootfs is tagged per arch (`ubuntu-26.04.1-net6-systemd-dns`
+vs `...-x86_64`), so an arm64 and an x86_64 store never mix.
 
 ---
 
@@ -507,7 +540,8 @@ apt-get install -y gcc libvulkan-dev libx11-dev
 
 The ICD reads `UML4T_VK_HOST` (default `192.168.127.254`), `UML4T_VK_PORT`,
 `UML4T_VK_TOKEN` and `VK_DRIVER_FILES` (point it at
-`/usr/share/vulkan/icd.d/uml4t_icd.aarch64.json`). Without `gcc` the shim stays
+`/usr/share/vulkan/icd.d/uml4t_icd.aarch64.json` on arm64 or
+`uml4t_icd.x86_64.json` on x86_64). Without `gcc` the shim stays
 disabled and boot prints a hint; `uml4t setup` and `uml4t repair <name> --init`
 reinstall the sources and helper.
 
@@ -556,9 +590,9 @@ default.
 
 ## How it works
 
-UML4T boots `linux-bionic` (the arm64 User-Mode Linux kernel) as a normal
-Termux process, with a PTY console and a Unix control socket managed by a
-supervisor process.
+UML4T boots the host-architecture UML kernel (`linux-bionic` on arm64,
+`linux-x86_64` on x86_64) as a normal unprivileged process, with a PTY console
+and a Unix control socket managed by a supervisor process.
 
 - **Userspace mode: SECCOMP.** Guest syscalls execute in a stub process and
   trap through a seccomp BPF filter; stub and kernel hand off through a shared
@@ -650,9 +684,12 @@ cargo test
 The binary is at `target/release/uml4t`. `make install
 PREFIX="$PREFIX"` is available too (`Makefile`).
 
-CI cross-builds for `aarch64-linux-android` with the Android NDK (r27c,
-API 24+) and publishes `uml4t` + `SHA256SUMS` on tags. The release binary is
-about 5.7 MB (aarch64, stripped, thin LTO). To cross-compile locally:
+CI runs the unit tests on an x86_64 Ubuntu host, cross-builds
+`aarch64-linux-android` with the Android NDK (r27c, API 24+) and builds
+`x86_64-unknown-linux-musl` with `musl-gcc`, then publishes `uml4t`,
+`uml4t-x86_64` and `SHA256SUMS` on tags. The arm64 release binary is about
+5.7 MB (stripped, thin LTO); the x86_64 one is a static musl binary. To
+cross-compile arm64 locally:
 
 ```sh
 NDK="${ANDROID_NDK_HOME:-$ANDROID_SDK_ROOT/ndk/27.2.12479018}"
@@ -668,15 +705,38 @@ The result is `target/aarch64-linux-android/release/uml4t`, a normal
 dynamically linked Android (bionic) executable for Termux - not a static musl
 binary. It cannot run on the x86_64 build host.
 
+For x86_64 Linux, with `musl-gcc` (Debian/Ubuntu: `musl-tools`):
+
+```sh
+rustup target add x86_64-unknown-linux-musl
+CC_x86_64_unknown_linux_musl=musl-gcc cargo build --release --target x86_64-unknown-linux-musl
+```
+
+The result is `target/x86_64-unknown-linux-musl/release/uml4t`, a static musl
+binary: CI verifies it has no `NEEDED` entries and no interpreter, so it runs
+on any x86_64 Linux (including Termux x86_64).
+
 ### Kernel and runtime payload
 
 [`.github/workflows/runtime-assets.yml`](.github/workflows/runtime-assets.yml)
-clones the pinned kernel fork, applies the UBD flush/vectored-I/O patches from
-`kernel/patches/`, builds with the config in `kernel/cfg-smp.txt`
-plus the Docker/netfilter/display symbols (NDK r29 clang), and publishes
-`linux-bionic`, `stub_exe`, gvproxy, the Ubuntu base mirror, guest support and
-the systemd packages to the `runtime-assets` release. This release is not
-marked "latest"; `uml4t setup` fetches from it.
+(arm64) and
+[`.github/workflows/runtime-assets-x86_64.yml`](.github/workflows/runtime-assets-x86_64.yml)
+(x86_64) clone the same pinned kernel fork and commit, apply the UBD
+flush/vectored-I/O patches from `kernel/patches/`, and build with the config in
+`kernel/cfg-smp.txt` plus the Docker/netfilter/display symbols. arm64 uses
+`SUBARCH=arm64` and the NDK r29 clang; x86_64 uses `SUBARCH=x86_64` and the
+runner's native gcc, pinned to the baseline x86-64 ISA (`-march=x86-64
+-mtune=generic`, no BMI2) with `CONFIG_X86_NATIVE_CPU` disabled. Each publishes
+to its own release - `runtime-assets` (`linux-bionic`, arm64 payload) and
+`runtime-assets-x86_64` (`linux-x86_64`, amd64 payload). Neither is marked
+"latest"; `uml4t setup` fetches from the release matching its build
+architecture.
+
+The x86_64 kernel is built from the same fork on purpose: an earlier
+mainline-built x86_64 UML kernel showed runaway guest memory growth during
+installs, unpacking and downloads (observation). The root cause is a
+hypothesis, not proven, and booting the x86_64 payload still has to be
+validated - see [docs/x86_64-port.md](docs/x86_64-port.md).
 
 ---
 
@@ -685,7 +745,7 @@ marked "latest"; `uml4t setup` fetches from it.
 ```
 Cargo.toml                crate manifest (flate2, ruzstd, rustls+webpki-roots, russh+tokio)
 Makefile                  build / install / test convenience targets
-src/                      Rust manager sources (v2.1.1)
+src/                      Rust manager sources (v2.2.0)
   main.rs                 CLI dispatch and command implementations
   cli.rs                  command registry, aliases, help, completion
   config.rs               INI v2 config, validation, legacy 1.x migration
@@ -714,8 +774,8 @@ kernel/                   pinned UML config (cfg-smp.txt) + UBD patches
 vk/icd/                   guest Vulkan ICD sources (alpha)
 
 bench/                    benchmark harness (shell + compiled suites) and raw results
-docs/                     performance investigation reports and index
-.github/workflows/        build.yml, release.yml, runtime-assets.yml
+docs/                     performance investigation reports, x86_64 port report and indexes
+.github/workflows/        build.yml, release.yml, runtime-assets.yml, runtime-assets-x86_64.yml
 ```
 
 Guest scripts are owned by `guest/*`; `src/guest_files.rs` embeds them with
@@ -725,6 +785,32 @@ Guest scripts are owned by `guest/*`; `src/guest_files.rs` embeds them with
 ---
 
 ## Changelog
+
+### 2.2.0
+
+- **x86_64 port:** the manager now targets two host architectures -
+  aarch64/Android (Termux, bionic `uml4t`) and x86_64 Linux (static musl
+  `uml4t-x86_64`, also usable in Termux x86_64). `src/arch.rs` selects the
+  runtime release tag (`runtime-assets` / `runtime-assets-x86_64`), kernel
+  (`linux-bionic` / `linux-x86_64`), gvproxy, Ubuntu base (arm64 / amd64), base
+  rootfs tag and `__NR_reboot` (142 / 169) at compile time.
+- **x86_64 kernel and asset pipeline:** a new
+  `.github/workflows/runtime-assets-x86_64.yml` builds the kernel from the same
+  pinned fork as arm64 with `ARCH=um SUBARCH=x86_64` and the runner's gcc
+  (baseline x86-64 ISA, `CONFIG_X86_NATIVE_CPU` off), and publishes
+  `linux-x86_64`, `stub_exe`, gvproxy, the amd64 Ubuntu base, guest support and
+  the amd64 systemd packages to the separate `runtime-assets-x86_64` release.
+  The mainline-built x86_64 UML kernel showed runaway guest memory growth
+  during installs/unpacking/downloads; using the shared fork is a hypothesis,
+  not a proven fix.
+- **Arch-derived guest paths:** the guest Vulkan ICD/installer paths follow the
+  guest triplet (`aarch64-linux-gnu` / `x86_64-linux-gnu`), the hostfs benchmark
+  uses the per-arch `msync` number, and the shutdown helpers get the per-arch
+  reboot syscall.
+- **CI and tests:** the arch-selection tests cover both branches on any host;
+  CI runs the unit tests on x86_64, builds both manager targets and verifies
+  the x86_64 binary is static. Booting the x86_64 guest is not validated yet -
+  see [docs/x86_64-port.md](docs/x86_64-port.md).
 
 ### 2.1.1
 

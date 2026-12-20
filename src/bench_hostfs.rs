@@ -47,6 +47,22 @@ pub const PAGE_SIZE: usize = 4096;
 pub const PATTERN_SEED: u32 = 0x5eed_1234;
 pub const MAX_SIZE: u64 = 256 * 1024 * 1024;
 
+/// The embedded Perl probe is written for the arm64 guest: its raw mmap/msync
+/// fallback (used when Sys::Mmap is unavailable) carries asm-generic syscall
+/// numbers. Rewrite them for x86_64 so that tier works there too.
+pub fn hostfs_bench_script(is_x86_64: bool) -> String {
+    let src = guest_files::HOSTFS_BENCH_PL;
+    if !is_x86_64 {
+        return src.to_string();
+    }
+    src.replace("syscall(222,", "syscall(9,") // mmap
+        .replace("syscall(227,", "syscall(26,") // msync
+        .replace(
+            "# aarch64: msync = 227, MS_SYNC = 4.",
+            "# x86_64: msync = 26, MS_SYNC = 4.",
+        )
+}
+
 /// Verdict thresholds from the GPU-gate spec.
 pub const COHERENCE_P99_MS: f64 = 50.0;
 pub const THROUGHPUT_GPU_MBPS: f64 = 200.0;
@@ -665,7 +681,8 @@ pub fn cmd(store: &Store, a: &[String]) -> Result<i32, String> {
     };
 
     let probe = bench_dir.join("probe.pl");
-    if !util::write_file(&probe, guest_files::HOSTFS_BENCH_PL.as_bytes(), 0o755) {
+    let script = hostfs_bench_script(crate::arch::X86_64);
+    if !util::write_file(&probe, script.as_bytes(), 0o755) {
         return Err(format!("cannot write {}", probe.display()));
     }
     let data_path = bench_dir.join("data.bin");
@@ -899,6 +916,19 @@ mod tests {
         assert_eq!(a, b);
         assert_ne!(a, c);
         assert_ne!(a, vec![0u8; PAGE_SIZE]);
+    }
+
+    #[test]
+    fn bench_script_uses_guest_syscall_numbers() {
+        let arm = hostfs_bench_script(false);
+        assert!(arm.contains("syscall(222,"));
+        assert!(arm.contains("syscall(227,"));
+        let x86 = hostfs_bench_script(true);
+        assert!(x86.contains("syscall(9,"));
+        assert!(x86.contains("syscall(26,"));
+        assert!(!x86.contains("syscall(222,"));
+        assert!(!x86.contains("syscall(227,"));
+        assert!(x86.contains("# x86_64: msync = 26, MS_SYNC = 4."));
     }
 
     #[test]

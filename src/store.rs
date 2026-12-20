@@ -411,19 +411,63 @@ fn install_guest_support(rootfs: &Path, tar: &Path) -> Result<(), String> {
     Ok(())
 }
 
+// Shared token expansion for embedded guest sources: the arm64 wording is the
+// checked-in file and the architecture-dependent bits are placeholders, so the
+// arm64 output stays byte-identical to the original scripts.
+fn substitute(body: &str, token: &str, value: &str) -> String {
+    let mut out = body.to_string();
+    let mut p = out.find(token);
+    while let Some(idx) = p {
+        out.replace_range(idx..idx + token.len(), value);
+        let from = idx + value.len();
+        p = out[from..].find(token).map(|q| from + q);
+    }
+    out
+}
+
 // The shutdown helpers use a raw reboot syscall number, which differs between
 // arm64 (142) and x86_64 (169). Both variants share one embedded source with a
 // placeholder so the generated guest files stay identical for arm64 installs.
 pub(crate) fn guest_script(body: &str) -> String {
-    const TOKEN: &str = "@U4T_REBOOT_NR@";
-    let mut out = body.to_string();
-    let mut p = out.find(TOKEN);
-    while let Some(idx) = p {
-        out.replace_range(idx..idx + TOKEN.len(), arch::REBOOT_NR);
-        let from = idx + arch::REBOOT_NR.len();
-        p = out[from..].find(TOKEN).map(|q| from + q);
+    substitute(body, "@U4T_REBOOT_NR@", arch::REBOOT_NR)
+}
+
+// The guest Vulkan ICD is built for the guest's multiarch triplet and its
+// manifest name follows the guest architecture. Both are pure functions of
+// `is_x86_64` so the arm64 suite also checks the x86_64 strings.
+pub(crate) fn vk_triplet(is_x86_64: bool) -> &'static str {
+    if is_x86_64 {
+        "x86_64-linux-gnu"
+    } else {
+        "aarch64-linux-gnu"
     }
-    out
+}
+
+pub(crate) fn vk_icd_json_name(is_x86_64: bool) -> &'static str {
+    if is_x86_64 {
+        "uml4t_icd.x86_64.json"
+    } else {
+        "uml4t_icd.aarch64.json"
+    }
+}
+
+pub(crate) fn vk_install_script(is_x86_64: bool) -> String {
+    let script = substitute(
+        guest_files::VK_INSTALL_SCRIPT,
+        guest_files::VK_TRIPLET_TOKEN,
+        vk_triplet(is_x86_64),
+    );
+    substitute(
+        &script,
+        guest_files::VK_ICD_JSON_TOKEN,
+        vk_icd_json_name(is_x86_64),
+    )
+}
+
+// The checked-in manifest is the arm64 one; only the multiarch triplet in its
+// library path differs per guest architecture.
+pub(crate) fn vk_icd_json(is_x86_64: bool) -> String {
+    guest_files::VK_ICD_JSON.replace(vk_triplet(false), vk_triplet(is_x86_64))
 }
 
 // Boot-time hook for the guest Vulkan-RPC shim (alpha). It is inserted by the
@@ -1408,6 +1452,31 @@ mod tests {
             format!("syscall({0}) and {0}", arch::REBOOT_NR)
         );
         assert_eq!(guest_script("none"), "none");
+    }
+
+    #[test]
+    fn vk_paths_follow_guest_arch() {
+        // The checked-in manifest is the arm64 one, so arm64 expansion is
+        // byte-identical to the embedded file.
+        assert!(guest_files::VK_ICD_JSON.contains("/usr/lib/aarch64-linux-gnu/"));
+        assert_eq!(vk_icd_json(false), guest_files::VK_ICD_JSON);
+        assert!(vk_icd_json(true).contains("/usr/lib/x86_64-linux-gnu/libvulkan_uml4t.so"));
+        assert!(!vk_icd_json(true).contains("aarch64"));
+
+        assert_eq!(vk_icd_json_name(false), "uml4t_icd.aarch64.json");
+        assert_eq!(vk_icd_json_name(true), "uml4t_icd.x86_64.json");
+
+        let arm = vk_install_script(false);
+        assert!(!arm.contains("@U4T_VK_"), "{arm}");
+        assert!(arm.contains("LIB=/usr/lib/aarch64-linux-gnu/libvulkan_uml4t.so"));
+        assert!(arm.contains("JSON=/usr/share/vulkan/icd.d/uml4t_icd.aarch64.json"));
+        assert!(arm.contains("$SRC/uml4t_icd.aarch64.json"));
+
+        let x86 = vk_install_script(true);
+        assert!(!x86.contains("@U4T_VK_"), "{x86}");
+        assert!(x86.contains("LIB=/usr/lib/x86_64-linux-gnu/libvulkan_uml4t.so"));
+        assert!(x86.contains("JSON=/usr/share/vulkan/icd.d/uml4t_icd.x86_64.json"));
+        assert!(x86.contains("$SRC/uml4t_icd.x86_64.json"));
     }
 
     #[test]

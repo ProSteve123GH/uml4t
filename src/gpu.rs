@@ -11,8 +11,10 @@ use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
+use crate::arch;
 use crate::config::Config;
 use crate::guest_files;
+use crate::store;
 use crate::store::Store;
 use crate::util;
 
@@ -46,34 +48,41 @@ pub const HOST_IP: &str = "192.168.127.254";
 
 /// Guest-side payloads installed into the base rootfs, as (relative path,
 /// content, mode). `repair --init` writes the same set into an ext4 image with
-/// the guest absolute paths prefixed by `/`.
-pub const GUEST_FILES: [(&str, &str, u32); 5] = [
-    (
-        "usr/local/share/uml4t/vk/uml4t_icd.c",
-        guest_files::VK_ICD_C,
-        0o644,
-    ),
-    (
-        "usr/local/share/uml4t/vk/vk_rpc.h",
-        guest_files::VK_ICD_H,
-        0o644,
-    ),
-    (
-        "usr/local/share/uml4t/vk/trap_procs.h",
-        guest_files::VK_TRAP_PROCS_H,
-        0o644,
-    ),
-    (
-        "usr/local/share/uml4t/vk/uml4t_icd.aarch64.json",
-        guest_files::VK_ICD_JSON,
-        0o644,
-    ),
-    (
-        "usr/local/sbin/u4t-vk-install",
-        guest_files::VK_INSTALL_SCRIPT,
-        0o755,
-    ),
-];
+/// the guest absolute paths prefixed by `/`. The Vulkan manifest and installer
+/// carry the guest multiarch triplet, so the set depends on the guest
+/// architecture (pure, so both variants are testable on either host).
+pub fn guest_files(is_x86_64: bool) -> Vec<(String, String, u32)> {
+    vec![
+        (
+            "usr/local/share/uml4t/vk/uml4t_icd.c".to_string(),
+            guest_files::VK_ICD_C.to_string(),
+            0o644,
+        ),
+        (
+            "usr/local/share/uml4t/vk/vk_rpc.h".to_string(),
+            guest_files::VK_ICD_H.to_string(),
+            0o644,
+        ),
+        (
+            "usr/local/share/uml4t/vk/trap_procs.h".to_string(),
+            guest_files::VK_TRAP_PROCS_H.to_string(),
+            0o644,
+        ),
+        (
+            format!(
+                "usr/local/share/uml4t/vk/{}",
+                store::vk_icd_json_name(is_x86_64)
+            ),
+            store::vk_icd_json(is_x86_64),
+            0o644,
+        ),
+        (
+            "usr/local/sbin/u4t-vk-install".to_string(),
+            store::vk_install_script(is_x86_64),
+            0o755,
+        ),
+    ]
+}
 
 // ---------------------------------------------------------------------------
 // runtime paths
@@ -351,8 +360,8 @@ pub fn stop_daemon(store: &Store, name: &str) -> i32 {
 
 /// Copy the ICD payloads and the installer helper into a rootfs directory.
 pub fn install_base_files(rootfs: &Path) -> Result<(), String> {
-    for (rel, body, mode) in GUEST_FILES {
-        let dest = rootfs.join(rel);
+    for (rel, body, mode) in guest_files(arch::X86_64) {
+        let dest = rootfs.join(&rel);
         let parent = dest.parent().unwrap_or(rootfs);
         if !util::ensure_dir(parent) {
             return Err(format!("cannot create {}", parent.display()));
@@ -441,8 +450,8 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(&root).unwrap();
         install_base_files(&root).unwrap();
-        for (rel, body, mode) in GUEST_FILES {
-            let p = root.join(rel);
+        for (rel, body, mode) in guest_files(arch::X86_64) {
+            let p = root.join(&rel);
             assert_eq!(std::fs::read_to_string(&p).unwrap(), body, "{rel}");
             assert_eq!(
                 std::fs::metadata(&p).unwrap().permissions().mode() & 0o777,
@@ -453,6 +462,51 @@ mod tests {
         // Idempotent: a second run rewrites the same content.
         install_base_files(&root).unwrap();
         std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn guest_files_follow_guest_arch() {
+        let has = |files: &[(String, String, u32)], rel: &str, needle: &str| {
+            files
+                .iter()
+                .any(|(r, body, _)| r == rel && body.contains(needle))
+        };
+        let arm = guest_files(false);
+        assert!(has(
+            &arm,
+            "usr/local/share/uml4t/vk/uml4t_icd.aarch64.json",
+            "/usr/lib/aarch64-linux-gnu/libvulkan_uml4t.so"
+        ));
+        assert!(has(
+            &arm,
+            "usr/local/sbin/u4t-vk-install",
+            "LIB=/usr/lib/aarch64-linux-gnu/libvulkan_uml4t.so"
+        ));
+        assert!(has(
+            &arm,
+            "usr/local/sbin/u4t-vk-install",
+            "uml4t_icd.aarch64.json"
+        ));
+        let x86 = guest_files(true);
+        assert!(has(
+            &x86,
+            "usr/local/share/uml4t/vk/uml4t_icd.x86_64.json",
+            "/usr/lib/x86_64-linux-gnu/libvulkan_uml4t.so"
+        ));
+        assert!(has(
+            &x86,
+            "usr/local/sbin/u4t-vk-install",
+            "LIB=/usr/lib/x86_64-linux-gnu/libvulkan_uml4t.so"
+        ));
+        assert!(has(
+            &x86,
+            "usr/local/sbin/u4t-vk-install",
+            "uml4t_icd.x86_64.json"
+        ));
+        // Neither variant leaves a placeholder behind.
+        for (rel, body, _) in arm.iter().chain(x86.iter()) {
+            assert!(!body.contains("@U4T_"), "{rel}: {body}");
+        }
     }
 
     #[test]

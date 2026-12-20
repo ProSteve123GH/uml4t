@@ -1,8 +1,8 @@
 //! Guest patch payloads embedded at compile time.
 //!
 //! Single source of truth stays `guest/*` at the repository root.
-//! `@U4T_REBOOT_NR@` is intentionally NOT substituted here: store.rs performs
-//! the substitution at runtime.
+//! `@U4T_REBOOT_NR@` and the Vulkan `@U4T_VK_*@` tokens are intentionally NOT
+//! substituted here: store.rs performs the substitution at runtime.
 
 pub const INIT_SCRIPT: &str = include_str!("../guest/init");
 pub const POWEROFF_SCRIPT: &str = include_str!("../guest/poweroff");
@@ -20,7 +20,15 @@ pub const HOSTFS_BENCH_PL: &str = include_str!("../guest/hostfs-bench.pl");
 pub const VK_ICD_C: &str = include_str!("../vk/icd/uml4t_icd.c");
 pub const VK_ICD_H: &str = include_str!("../vk/icd/vk_rpc.h");
 pub const VK_TRAP_PROCS_H: &str = include_str!("../vk/icd/trap_procs.h");
+/// The checked-in manifest is the arm64 one; store::vk_icd_json rewrites its
+/// multiarch triplet for the x86_64 guest.
 pub const VK_ICD_JSON: &str = include_str!("../vk/icd/uml4t_icd.aarch64.json");
+
+/// Guest multiarch triplet in the Vulkan ICD paths. Expanded by store.rs:
+/// `aarch64-linux-gnu` on arm64, `x86_64-linux-gnu` on x86_64.
+pub const VK_TRIPLET_TOKEN: &str = "@U4T_VK_TRIPLET@";
+/// ICD manifest file name. Expanded by store.rs to `uml4t_icd.<arch>.json`.
+pub const VK_ICD_JSON_TOKEN: &str = "@U4T_VK_ICD_JSON@";
 
 // Installed as /usr/local/sbin/u4t-vk-install and called best-effort from the
 // guest /init. Kept inline (not a guest/ file) so it ships with the binary.
@@ -29,8 +37,8 @@ pub const VK_INSTALL_SCRIPT: &str = r#"#!/bin/sh
 # Compiles the Vulkan-RPC ICD when a compiler is available and installs its
 # ICD manifest. Best effort: always exits 0 so a boot hook never fails.
 SRC=/usr/local/share/uml4t/vk
-LIB=/usr/lib/aarch64-linux-gnu/libvulkan_uml4t.so
-JSON=/usr/share/vulkan/icd.d/uml4t_icd.aarch64.json
+LIB=/usr/lib/@U4T_VK_TRIPLET@/libvulkan_uml4t.so
+JSON=/usr/share/vulkan/icd.d/@U4T_VK_ICD_JSON@
 hint() {
   echo "uml4t: $*" >&2
   [ -w /dev/console ] && echo "uml4t: $*" > /dev/console
@@ -52,7 +60,7 @@ if ! gcc -shared -fPIC -O2 -Wl,-Bsymbolic -o "$LIB" "$SRC/uml4t_icd.c" -pthread 
   exit 0
 fi
 chmod 0755 "$LIB"
-install -D -m 0644 "$SRC/uml4t_icd.aarch64.json" "$JSON"
+install -D -m 0644 "$SRC/@U4T_VK_ICD_JSON@" "$JSON"
 hint "guest Vulkan ICD installed"
 "#;
 
