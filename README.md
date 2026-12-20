@@ -1,6 +1,6 @@
 # UML4T
 
-**Current release: 2.2.0.**
+**Current release: 2.2.1.**
 
 UML4T is a rootless container manager for Termux on Android (aarch64) and for
 x86_64 Linux. It boots a real Linux kernel as an ordinary unprivileged process
@@ -785,6 +785,19 @@ Guest scripts are owned by `guest/*`; `src/guest_files.rs` embeds them with
 ---
 
 ## Changelog
+
+### 2.2.1
+
+- **Private instance config:** new config files are written atomically with
+  mode 0600, so instance configuration stays readable only by the owner.
+- **x86_64 UML kernel build fix:** a new kernel patch
+  (`0003-um-host-headers-guard-alloc-size.patch`) guards the kernel
+  `__alloc_size__` macro around host glibc includes, fixing the x86_64 UML
+  build.
+- **Refreshed runtime pins:** the systemd `.deb` pins in both runtime-asset
+  workflows are updated to 259.5-0ubuntu3.4 (arm64 and amd64), restoring both
+  `runtime-assets` pipelines.
+- No behaviour changes otherwise.
 
 ### 2.2.0
 

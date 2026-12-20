@@ -1,0 +1,45 @@
+From: uml4t
+Subject: [PATCH] um: guard __alloc_size__ around host glibc includes in shared/user.h
+
+arch/um/include/shared/user.h includes host glibc headers (<sys/types.h>)
+while the kernel's __alloc_size__ macro (include/linux/compiler_attributes.h)
+is already defined. glibc expands __attribute_alloc_size__(params) to
+__attribute__((__alloc_size__ params)), so the kernel macro is expanded
+inside __attribute__ and the host header fails to parse:
+
+  include/linux/compiler_attributes.h:44: error: expected ')' before '__attribute__'
+  /usr/include/stdlib.h:677: error: expected ',' or ';' before ')' token
+
+This is host-glibc drift rather than anything specific to this UML fork,
+but both payload pipelines build ARCH=um with the host toolchain, so guard
+the include: push/undef __alloc_size__ before <sys/types.h> and pop it
+afterwards. GCC and clang both support push_macro/pop_macro.
+
+Signed-off-by: uml4t
+---
+ arch/um/include/shared/user.h | 11 +++++++++++
+ 1 file changed, 11 insertions(+)
+
+diff --git a/arch/um/include/shared/user.h b/arch/um/include/shared/user.h
+index 139eb78..b8cef99 100644
+--- a/arch/um/include/shared/user.h
++++ b/arch/um/include/shared/user.h
+@@ -21,7 +21,18 @@
+ #include <linux/types.h>
+ #else
+ #include <stddef.h>
++/*
++ * Host glibc headers reachable from <sys/types.h> use
++ * __attribute_alloc_size__(), which glibc defines in terms of __alloc_size__:
++ * __attribute__((__alloc_size__ params)). The kernel already defines
++ * __alloc_size__ (include/linux/compiler_attributes.h), so it would expand
++ * inside __attribute__ and the host header fails to parse. Hide the kernel
++ * definition while including the host header, then restore it.
++ */
++#pragma push_macro("__alloc_size__")
++#undef __alloc_size__
+ #include <sys/types.h>
++#pragma pop_macro("__alloc_size__")
+ #endif
+ 
+ extern void panic(const char *fmt, ...)

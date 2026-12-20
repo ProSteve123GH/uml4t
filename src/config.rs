@@ -260,7 +260,9 @@ fn atomic_write(path: &Path, data: &[u8]) -> Result<(), String> {
         .write(true)
         .create(true)
         .truncate(true)
-        .mode(0o644)
+        // The instance config can hold secrets (e.g. gpu.token), so keep it
+        // private to the owner.
+        .mode(0o600)
         .open(tmp_path)
     {
         Ok(f) => f,
@@ -918,9 +920,12 @@ mod tests {
         // The file on disk is exactly serialize().
         assert_eq!(std::fs::read_to_string(&p).unwrap(), serialize(&c));
         let mode = std::fs::metadata(&p).unwrap().permissions().mode() & 0o777;
-        // open(2) mode is masked by the process umask (C++ behaves the same).
+        // The config can hold secrets, so the intended mode is private 0600.
+        // open(2) masks the requested mode with the process umask, which can
+        // only clear bits: owner rw must be set and nothing else (group,
+        // other, exec) may ever be, independent of the umask.
         assert_eq!(mode & 0o600, 0o600);
-        assert_eq!(mode & 0o077, 0);
+        assert_eq!(mode & !0o600, 0);
         std::fs::remove_dir_all(&dir).ok();
     }
 

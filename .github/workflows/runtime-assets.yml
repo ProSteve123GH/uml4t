@@ -403,12 +403,12 @@ jobs:
             linux-bionic stub_exe gvproxy-linux-arm64 \
             ubuntu-base-26.04.1-base-arm64.tar.gz guest-support.tar.gz > SHA256SUMS
           printf '%s\n' \
-            'libsystemd0_262.1-1ubuntu1_arm64.deb 631e26b1af7d052f84f3a0940b6e160aa63f95254c7872bd814108a67db87fb9' \
-            'libudev1_262.1-1ubuntu1_arm64.deb dc692ecd825bf33e76ee329d95ad1c5ade23cec021e354681aeecdcda1183382' \
-            'libsystemd-shared_262.1-1ubuntu1_arm64.deb 4cd27ce66a3feaea31067d619482e5edb80073461c1086f2da03c24765b50729' \
-            'systemd_262.1-1ubuntu1_arm64.deb a78e03139805e0576de44a777f4095967ee82155ba3621ac96013cb07e82370b' \
-            'systemd-sysv_262.1-1ubuntu1_arm64.deb f5e5443bc1b26cc83d3b17ddc353835e7bb115eddeda7cfd529156665cde5dc2' \
-            'udev_262.1-1ubuntu1_arm64.deb 3b529b473f1dfd26faa22e5cff8eceea93706723108ccaa6c6ebbc55c05dedde' |
+            'libsystemd0_259.5-0ubuntu3.4_arm64.deb da6d19b78ccfd457838dff702b67c1deea1070c6aa2315d785229208fc21f9cb' \
+            'libudev1_259.5-0ubuntu3.4_arm64.deb 860a41281e6d90b25c8bbd0db89c3ad1c0c1a75126fedf47e3149f15015708fa' \
+            'libsystemd-shared_259.5-0ubuntu3.4_arm64.deb aea5d40b9db50c324813f427b233f9b7f4996c93539c78e19effdcd9b2838229' \
+            'systemd_259.5-0ubuntu3.4_arm64.deb ff995fbcdc49dab7e101b42011f2970db62cfafd1c03ae832fc0370f94acd547' \
+            'systemd-sysv_259.5-0ubuntu3.4_arm64.deb c647112ec81befa0e8674d3e9d02f2d7246464708bffddd89152010301eae8f6' \
+            'udev_259.5-0ubuntu3.4_arm64.deb 06326363293814a351f8d77ddb441de1d821c94167acf037f3e8763413294d0e' |
           while read -r name sha; do
             curl -fsSL --retry 3 -o "$name" \
               "https://ports.ubuntu.com/ubuntu-ports/pool/main/s/systemd/$name"
@@ -437,7 +437,7 @@ jobs:
             - Apply local UBD patches to the pinned kernel: REQ_OP_FLUSH
               reaches fdatasync on the writable fd, and adjacent segments use
               preadv/pwritev on non-COW requests.
-            - Add pinned systemd 262.1-1ubuntu1 arm64 packages and manifest
+            - Add pinned systemd 259.5-0ubuntu3.4 arm64 packages and manifest
               entries for optional systemd guests.
 
             The normal stable release contains only the `uml4t` binary and its

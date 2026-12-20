@@ -18,9 +18,10 @@ payload pipelines:
 |---|---|
 | `0001-ubd-flush-fix.patch` | Dispatch `REQ_OP_FLUSH` from `io_thread()` (it has `desc_cnt == 0`, so the descriptor loop skipped it) and `fdatasync()` the writable fd (`fds[1]`, correct for COW too) instead of the read-only backing fd. |
 | `0002-ubd-vectored-io.patch` | For non-COW READ/WRITE requests with more than one segment, issue one `preadv()`/`pwritev()` over the adjacent segments instead of one syscall per segment. COW, FLUSH, DISCARD and single-segment requests keep the original per-segment path. |
+| `0003-um-host-headers-guard-alloc-size.patch` | Guard the kernel `__alloc_size__` macro around host glibc includes in `arch/um/include/shared/user.h` (`#pragma push_macro`/`#undef`/`pop_macro` around `<sys/types.h>`) so UML host code compiles against glibc versions that define `__attribute_alloc_size__`. Applies to both pipelines. |
 
-Order matters: apply `0001` before `0002`. Both apply cleanly in sequence to the
-pinned commit above (verified with `git apply --check`).
+Order matters: apply `0001` before `0002`, then `0003`. All three apply cleanly
+in sequence to the pinned commit above (verified with `git apply --check`).
 
 Regenerate from a patched kernel tree (kept locally at `~/linux-um-arm64`):
 
