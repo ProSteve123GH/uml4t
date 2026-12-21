@@ -20,14 +20,12 @@ permissions:
   contents: write
 
 env:
-  # The x86_64 kernel is built from the same pinned UML fork as arm64:
-  # SUBARCH only selects the guest ISA at build time, the source tree is
-  # shared. Rationale (user observation, hypothesis only): the mainline-built
-  # x86_64 UML kernel showed runaway guest memory growth during
-  # installs/unpacking/downloads until the OOM killer fired; building both
-  # kernels from one source keeps the two payloads consistent.
-  KSRC: https://github.com/Raymer8639/linux-um-arm64
-  KERNEL_COMMIT: "169b17ff3f66d507cb137b770ceb1fd9f4547a32"
+  # x86_64 runtime assets are built from upstream Linux v7.2-rc4; the arm64
+  # pipeline keeps the Raymer8639/linux-um-arm64 fork. The earlier
+  # mainline-built x86_64 kernel was reported to show guest memory growth
+  # during installs/unpacking/downloads (unproven hypothesis, to be validated).
+  KSRC: https://github.com/torvalds/linux.git
+  KERNEL_COMMIT: "1590cf0329716306e948a8fc29f1d3ee87d3989f"
   # Keep the kernel version/identity reproducible.
   KBUILD_BUILD_TIMESTAMP: "Thu Oct 23 23:21:58 UTC 2026"
   KBUILD_BUILD_USER: uml4t
@@ -425,20 +423,22 @@ jobs:
             Android/arm64 payload is unchanged.
 
             Contains the CI-built x86_64 UML kernel (`linux-x86_64`, built from
-            the pinned `Raymer8639/linux-um-arm64` fork at the same commit as
-            the arm64 payload with `SUBARCH=x86_64`, with the UML4T UBD patches
-            applied and compiled for the baseline x86-64 ISA so pre-Haswell
-            CPUs work) and its `stub_exe`, the Ubuntu 26.04.1 amd64 base
+            upstream Linux v7.2-rc4 at the pinned commit with
+            `ARCH=um SUBARCH=x86_64`, with the UML4T patches applied and
+            compiled for the baseline x86-64 ISA so pre-Haswell CPUs work)
+            and its `stub_exe`, the Ubuntu 26.04.1 amd64 base
             mirror, gvproxy v0.9.0 for amd64, the guest BusyBox + Dropbear
             support archive, and the pinned Ubuntu 26.04.1 amd64 systemd `.deb`
             packages used by `create --init systemd`. `SHA256SUMS` is the
             manifest used by `uml4t setup`.
 
             Changelog for this runtime payload:
-            - Build the x86_64 kernel from the same pinned fork as arm64
-              (SUBARCH=x86_64) instead of mainline, as a hypothesis for the
-              guest memory growth seen with the mainline-built kernel during
-              installs/unpacking/downloads.
+            - Build the x86_64 kernel from upstream Linux v7.2-rc4 instead of
+              the arm64 fork. The guest memory growth reported with the
+              earlier mainline-built kernel remains an unproven hypothesis to
+              be validated.
+            - Guard the kernel `__alloc_size__` macro from host glibc headers
+              on UML host-side files, fixing the x86_64 `fd.o` build failure.
             - Apply local UBD patches to the pinned kernel: REQ_OP_FLUSH
               reaches fdatasync on the writable fd, and adjacent segments use
               preadv/pwritev on non-COW requests.
