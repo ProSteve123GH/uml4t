@@ -35,56 +35,56 @@ struct SystemdDeb {
 #[cfg(target_arch = "x86_64")]
 const SYSTEMD_DEBS: &[SystemdDeb] = &[
     SystemdDeb {
-        file: "libsystemd0_262.1-1ubuntu1_amd64.deb",
-        sha: "d7d6224f59da52b0bf3b912cd3afc134d8f52dc4659634ea0cc7c64eb948c841",
+        file: "libsystemd0_259.5-0ubuntu3.4_amd64.deb",
+        sha: "d14d911e893527ee8d75855289bd180f94676607177aeae46946093584b493ce",
     },
     SystemdDeb {
-        file: "libudev1_262.1-1ubuntu1_amd64.deb",
-        sha: "4e9851a3657b6321238e70725f4d3e8f8c17c1608c401d2500b39ed7fe3bdc05",
+        file: "libudev1_259.5-0ubuntu3.4_amd64.deb",
+        sha: "160b6b18d41c94171a3a6894cbc05f183a534adf8775c2c6fbdd550c4cf42534",
     },
     SystemdDeb {
-        file: "libsystemd-shared_262.1-1ubuntu1_amd64.deb",
-        sha: "4acc432f767d5b63e483d1d4df4a9423195bc669235f5182e831dd75375cd083",
+        file: "libsystemd-shared_259.5-0ubuntu3.4_amd64.deb",
+        sha: "9b30b1e96cc8b48f94a2df5c1cbee7690e16f727d71b40c458a64aabe15db35f",
     },
     SystemdDeb {
-        file: "systemd_262.1-1ubuntu1_amd64.deb",
-        sha: "88fc938515b9217f91d0d3c20530aac88caec0c8dbd76bf8aff5ec2185969032",
+        file: "systemd_259.5-0ubuntu3.4_amd64.deb",
+        sha: "1b2eca56c5cfdbc1aca78591a68f94b7e1c996abd52095587069776b816b9dca",
     },
     SystemdDeb {
-        file: "systemd-sysv_262.1-1ubuntu1_amd64.deb",
-        sha: "6957f8b7eb97848f7bb76d47eadd6eaf480ee7b46f252020c034681df3332812",
+        file: "systemd-sysv_259.5-0ubuntu3.4_amd64.deb",
+        sha: "2c76e690808c26fbc3bdbfe47d760ba50e7dcb0a821eded3d00412117ae0516e",
     },
     SystemdDeb {
-        file: "udev_262.1-1ubuntu1_amd64.deb",
-        sha: "61b9dfe0feb595b998814b5aeeebd76cffdbb958e3442d66c5fac6251c8e7d63",
+        file: "udev_259.5-0ubuntu3.4_amd64.deb",
+        sha: "b4de0a05d8cd58e5de0ebb7a5c73784dda6a61df2fe5129affa7e4a5aef282ad",
     },
 ];
 
 #[cfg(not(target_arch = "x86_64"))]
 const SYSTEMD_DEBS: &[SystemdDeb] = &[
     SystemdDeb {
-        file: "libsystemd0_262.1-1ubuntu1_arm64.deb",
-        sha: "631e26b1af7d052f84f3a0940b6e160aa63f95254c7872bd814108a67db87fb9",
+        file: "libsystemd0_259.5-0ubuntu3.4_arm64.deb",
+        sha: "da6d19b78ccfd457838dff702b67c1deea1070c6aa2315d785229208fc21f9cb",
     },
     SystemdDeb {
-        file: "libudev1_262.1-1ubuntu1_arm64.deb",
-        sha: "dc692ecd825bf33e76ee329d95ad1c5ade23cec021e354681aeecdcda1183382",
+        file: "libudev1_259.5-0ubuntu3.4_arm64.deb",
+        sha: "860a41281e6d90b25c8bbd0db89c3ad1c0c1a75126fedf47e3149f15015708fa",
     },
     SystemdDeb {
-        file: "libsystemd-shared_262.1-1ubuntu1_arm64.deb",
-        sha: "4cd27ce66a3feaea31067d619482e5edb80073461c1086f2da03c24765b50729",
+        file: "libsystemd-shared_259.5-0ubuntu3.4_arm64.deb",
+        sha: "aea5d40b9db50c324813f427b233f9b7f4996c93539c78e19effdcd9b2838229",
     },
     SystemdDeb {
-        file: "systemd_262.1-1ubuntu1_arm64.deb",
-        sha: "a78e03139805e0576de44a777f4095967ee82155ba3621ac96013cb07e82370b",
+        file: "systemd_259.5-0ubuntu3.4_arm64.deb",
+        sha: "ff995fbcdc49dab7e101b42011f2970db62cfafd1c03ae832fc0370f94acd547",
     },
     SystemdDeb {
-        file: "systemd-sysv_262.1-1ubuntu1_arm64.deb",
-        sha: "f5e5443bc1b26cc83d3b17ddc353835e7bb115eddeda7cfd529156665cde5dc2",
+        file: "systemd-sysv_259.5-0ubuntu3.4_arm64.deb",
+        sha: "c647112ec81befa0e8674d3e9d02f2d7246464708bffddd89152010301eae8f6",
     },
     SystemdDeb {
-        file: "udev_262.1-1ubuntu1_arm64.deb",
-        sha: "3b529b473f1dfd26faa22e5cff8eceea93706723108ccaa6c6ebbc55c05dedde",
+        file: "udev_259.5-0ubuntu3.4_arm64.deb",
+        sha: "06326363293814a351f8d77ddb441de1d821c94167acf037f3e8763413294d0e",
     },
 ];
 
@@ -1441,6 +1441,26 @@ mod tests {
         assert_eq!(size_bytes("0"), 0);
         assert_eq!(size_bytes(""), 0);
         assert_eq!(size_bytes("512MB"), 512 * 1024 * 1024);
+    }
+
+    #[test]
+    fn systemd_debs_unique_with_arch_suffix() {
+        let arch = if cfg!(target_arch = "x86_64") {
+            "amd64"
+        } else {
+            "arm64"
+        };
+        assert_eq!(SYSTEMD_DEBS.len(), 6);
+        let mut seen = std::collections::HashSet::new();
+        for d in SYSTEMD_DEBS {
+            assert!(
+                d.file.ends_with(&format!("_{arch}.deb")),
+                "{} lacks _{arch}.deb",
+                d.file
+            );
+            assert_eq!(d.sha.len(), 64, "{} has a non-sha256 digest", d.file);
+            assert!(seen.insert(d.file), "duplicate package {}", d.file);
+        }
     }
 
     #[test]

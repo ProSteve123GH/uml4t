@@ -42,7 +42,7 @@ extern "C" fn on_sigint(_: c_int) {
     unsafe { _exit(0) }
 }
 
-const UML4T_VERSION: &str = "2.2.1";
+const UML4T_VERSION: &str = "2.2.2";
 
 type CmdResult = Result<i32, String>;
 
